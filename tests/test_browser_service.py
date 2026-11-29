@@ -210,6 +210,15 @@ async def test_add_task(browser, downloadFolder):
     assert (task.name, task.outputFolder) == ("Clip.mp4", downloadFolder / "out")
 
 
+async def test_add_task_strips_manifest_suffix_from_title(browser):
+    result = await createTask(browser, source="page_media", title="演示.m3u8",
+                              payload={"url": "http://test/演示.mp4"})
+
+    [task] = browser.engine.taskService.tasks
+    assert result["status"] == "created"
+    assert task.name == "演示.mp4"
+
+
 async def test_add_task_with_decryption_keys(browser):
     result = await createTask(browser, source="page_media", payload={
         "url": "http://test/master.m3u8", "decryptionKeys": ["kid:key"]})

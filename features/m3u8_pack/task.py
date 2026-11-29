@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlparse
 
 from loguru import logger
 
@@ -33,6 +34,19 @@ LIVE_RECORD_PATTERN = re.compile(
     rf"({_DURATION})/({_DURATION})\s+\d+\.\d+(?:KB|MB|GB|B)\s+\d+/\d+\s+(Recording|Waiting)\s+(-|{_SPEED})"
 )
 MANIFEST_SUFFIXES = {".m3u8", ".m3u", ".mpd"}
+X_GENERIC_TITLES = frozenset({
+    "主页 x", "home x",
+    "探索 x", "explore x",
+    "书签 x", "bookmarks x",
+    "通知 x", "notifications x",
+    "消息 x", "messages x",
+    "搜索 x", "search x",
+    "为你推荐 x", "for you x",
+    "正在关注 x", "following x",
+    "x", "twitter",
+})
+X_VIDEO_PATH_PATTERN = re.compile(r"/(?:amplify_video|ext_tw_video)/([^/]+)")
+X_GIF_PATH_PATTERN = re.compile(r"/tweet_video/([^/]+)")
 IGNORED_OUTPUT_SUFFIXES = {".json", ".txt", ".log", ".tmp", ".ghd"}
 OUTPUT_STEM = "output"
 DECRYPTION_ENGINES = {
@@ -73,6 +87,44 @@ UNHANDLED_PATTERN = re.compile(
 
 def toBool(value: bool) -> str:
     return "true" if value else "false"
+
+
+def stripManifestSuffix(name: str) -> str:
+    ext = Path(name).suffix
+    if ext.lower() in MANIFEST_SUFFIXES:
+        ext = ""
+        stem = name
+    else:
+        stem = name[:-len(ext)] if ext else name
+    while True:
+        suffix = Path(stem).suffix
+        if suffix.lower() not in MANIFEST_SUFFIXES:
+            break
+        stem = stem[:-len(suffix)]
+    return f"{stem}{ext}"
+
+
+def resolveXMediaName(name: str, url: str) -> str:
+    ext = Path(name).suffix
+    stem = name[:-len(ext)] if ext else name
+    normalized = re.sub(r"^\(\d+\)\s*", "", stem.strip())
+    normalized = re.sub(r"[/_\s]+", " ", normalized).strip().lower()
+    if normalized not in X_GENERIC_TITLES:
+        return name
+
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host != "twimg.com" and not host.endswith(".twimg.com"):
+        return name
+
+    if match := X_VIDEO_PATH_PATTERN.search(parsed.path):
+        return f"X_video_{match.group(1)}{ext}"
+    if match := X_GIF_PATH_PATTERN.search(parsed.path):
+        mediaId = Path(match.group(1)).stem or match.group(1)
+        return f"X_gif_{mediaId}{ext}"
+    lastSegment = parsed.path.rstrip("/").rsplit("/", 1)[-1]
+    mediaId = Path(lastSegment).stem or lastSegment
+    return f"X_media_{mediaId}{ext}" if mediaId else name
 
 
 def decodeText(data: bytes, fallbackEncoding: str = "") -> str:
@@ -148,6 +200,7 @@ class M3U8Task(Task):
     subtitleLanguages: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
+        self.name = self._normalizeName(self.name)
         super().__post_init__()
         # 直播流不存在断点：PAUSED/RUNNING 只可能是退出竞争或崩溃残留，
         # 录制在进程结束的一刻就已终结，加载时校正为已完成
@@ -166,12 +219,20 @@ class M3U8Task(Task):
             return step.key in self.subtitleLanguages
         return True
 
-    def setName(self, name: str) -> None:
+    def _normalizeName(self, name: str) -> str:
         suffix = Path(name).suffix
         if suffix.lower() in MANIFEST_SUFFIXES:
-            targetSuffix = Path(self.name).suffix or (".ts" if self.isLive else ".mp4")
+            existingSuffix = Path(self.name).suffix
+            targetSuffix = (
+                existingSuffix
+                if existingSuffix and existingSuffix.lower() not in MANIFEST_SUFFIXES
+                else (".ts" if self.isLive else ".mp4")
+            )
             name = f"{name[:-len(suffix)]}{targetSuffix}"
-        super().setName(name)
+        return resolveXMediaName(stripManifestSuffix(name), self.url)
+
+    def setName(self, name: str) -> None:
+        super().setName(self._normalizeName(name))
 
     def setOptions(self, options: dict) -> None:
         previousPaths = [(step, step.outputPath) for step in self.steps]

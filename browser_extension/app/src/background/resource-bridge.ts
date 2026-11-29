@@ -17,7 +17,7 @@ import {
     BRIDGE_RESOURCE_CACHE_KEY,
 } from "./constants";
 import {findTab, loadSessionState, openActionPopup, queryTabs, saveSessionState,} from "./chrome-helpers";
-import {toResourceTaskOptions, taskNameForResource, resourceNameFromCapture} from "./download-spec";
+import {toResourceTaskOptions, taskNameForResource, taskTitleForResource, resourceNameFromCapture} from "./download-spec";
 import {
     ResourceCache,
     selectAllowedHeaders,
@@ -448,7 +448,7 @@ export function createResourceBridge(options: {
       const result = await options.sendDesktopRequest<CommandResult>({
         type: "create_task",
         source: "resource",
-        title: spec.filename,
+        title: taskTitleForResource(resource),
         payload,
       });
 
@@ -494,6 +494,14 @@ export function createResourceBridge(options: {
     resource.referer = fallback;
   }
 
+  function prepareCachedResource(resource: Resource, fallbackTitle: string, fallbackPageUrl: string): Resource {
+    setMissingReferer(resource, fallbackPageUrl);
+    if (fallbackTitle.trim() && fallbackTitle !== resource.pageTitle) {
+      return { ...resource, pageTitle: fallbackTitle };
+    }
+    return resource;
+  }
+
   // Strategy already proved this URL belongs to the active video, so we must dispatch
   // something — desktop range-probes whatever metadata we can't fill in. The synthesized
   // row goes into the cache so setSent can find it and a later webRequest event can merge
@@ -503,14 +511,12 @@ export function createResourceBridge(options: {
 
     const direct = cache.resourceById(id);
     if (direct) {
-      setMissingReferer(direct, fallbackPageUrl);
-      return direct;
+      return prepareCachedResource(direct, fallbackTitle, fallbackPageUrl);
     }
 
     const waited = await cache.waitForResource(id, 1500);
     if (waited) {
-      setMissingReferer(waited, fallbackPageUrl);
-      return waited;
+      return prepareCachedResource(waited, fallbackTitle, fallbackPageUrl);
     }
 
     const snapshot = cache.headerSnapshotByUrl(url);

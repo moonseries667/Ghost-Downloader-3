@@ -4,7 +4,9 @@ from pathlib import Path
 
 import pytest
 from aiohttp import web
+from wreq import exceptions as wreqExceptions
 
+import m3u8_pack.pack as m3u8Pack
 from app.models.pack import PackServices
 from app.models.task import ResourceTaskOptions, TaskOptions
 from ffmpeg_pack.pack import FFmpegPack
@@ -146,3 +148,106 @@ async def test_add_with_subtitle_holds_side_file(engine, features, startServer, 
     engine.taskService.add(task, autoStart=False)
 
     assert namesIn(downloadFolder) == ["master.mp4", "master.zh.srt"]
+
+
+class FakeManifestResponse:
+    def __init__(
+        self,
+        body: str,
+        url: str,
+        headers: list[tuple[bytes, bytes]] | None = None,
+        statusError: Exception | None = None,
+    ):
+        self._body = body
+        self.url = url
+        self.headers = headers or [(b"content-type", b"application/vnd.apple.mpegurl")]
+        self._statusError = statusError
+        self.closed = False
+
+    def raise_for_status(self) -> None:
+        if self._statusError is not None:
+            raise self._statusError
+
+    async def text(self) -> str:
+        return self._body
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeManifestClient:
+    def __init__(self, outcome: FakeManifestResponse | Exception):
+        self._outcome = outcome
+        self.closed = False
+
+    async def get(self, url: str) -> FakeManifestResponse:
+        if isinstance(self._outcome, Exception):
+            raise self._outcome
+        return self._outcome
+
+    def close(self) -> None:
+        self.closed = True
+
+
+async def test_parse_manifest_retries_transient_errors(features, monkeypatch):
+    monkeypatch.setattr(m3u8Pack, "FETCH_RETRY_DELAY", 0)
+    manifestUrl = "https://video.twimg.com/ext_tw_video/1/pu/pl/master.m3u8"
+    response = FakeManifestResponse(PLAYLIST.decode(), manifestUrl)
+    outcomes: list[FakeManifestResponse | Exception] = [
+        wreqExceptions.ConnectionError("SYSCALL (5)"),
+        wreqExceptions.ConnectionError("SYSCALL (5)"),
+        response,
+    ]
+    clients: list[FakeManifestClient] = []
+    clientKwargs: list[dict] = []
+
+    def fakeBuildClient(**kwargs):
+        clientKwargs.append(kwargs)
+        client = FakeManifestClient(outcomes[len(clients)])
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(m3u8Pack, "buildClient", fakeBuildClient)
+
+    task = await features.parse(TaskOptions(url=manifestUrl))
+
+    assert isinstance(task, M3U8Task)
+    assert not task.isLive
+    assert len(clients) == 3
+    assert all(client.closed for client in clients)
+    assert all(
+        kw["timeout"] == m3u8Pack.MANIFEST_TIMEOUT and kw["readTimeout"] == m3u8Pack.MANIFEST_TIMEOUT
+        for kw in clientKwargs
+    )
+    assert response.closed
+
+
+@pytest.mark.parametrize("error", [
+    wreqExceptions.StatusError("403"),
+    ValueError("bad manifest"),
+])
+async def test_parse_manifest_does_not_retry_non_transient_error(features, monkeypatch, error):
+    monkeypatch.setattr(m3u8Pack, "FETCH_RETRY_DELAY", 0)
+    manifestUrl = "https://video.twimg.com/ext_tw_video/1/pu/pl/master.m3u8"
+    response = (
+        FakeManifestResponse("", manifestUrl, statusError=error)
+        if isinstance(error, wreqExceptions.StatusError)
+        else None
+    )
+    outcome: FakeManifestResponse | Exception = response if response is not None else error
+    clients: list[FakeManifestClient] = []
+
+    def fakeBuildClient(**kwargs):
+        client = FakeManifestClient(outcome)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(m3u8Pack, "buildClient", fakeBuildClient)
+
+    with pytest.raises(type(error)):
+        await features.parse(TaskOptions(url=manifestUrl))
+
+    assert len(clients) == 1
+    assert clients[0].closed
+    if response is not None:
+        assert response.closed

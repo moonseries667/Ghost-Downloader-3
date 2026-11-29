@@ -507,8 +507,14 @@ class BrowserService:
 
         if title:
             existingSuffix = Path(task.name).suffix
-            if existingSuffix and not title.lower().endswith(existingSuffix.lower()):
-                task.setName(title + existingSuffix)
+            if existingSuffix:
+                titleSuffix = Path(title).suffix
+                if titleSuffix.lower() in {".m3u8", ".m3u", ".mpd"} and titleSuffix.lower() != existingSuffix.lower():
+                    title = title[:-len(titleSuffix)]
+                if not title.lower().endswith(existingSuffix.lower()):
+                    task.setName(title + existingSuffix)
+                else:
+                    task.setName(title)
             else:
                 task.setName(title)
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import os
+import re
 import sys
 from asyncio import TaskGroup, CancelledError
 from collections.abc import Awaitable, Callable
@@ -10,6 +11,7 @@ from contextlib import suppress
 from dataclasses import field, dataclass
 from pathlib import Path
 from struct import unpack, pack
+from urllib.parse import urlparse
 
 from loguru import logger
 from wreq import HeaderMap
@@ -28,6 +30,42 @@ HTML_CONTENT_TYPES = frozenset({"text/html", "application/xhtml+xml"})
 HTML_SUFFIXES = frozenset({".html", ".htm", ".xhtml"})
 WEB_DOCUMENT_SUFFIXES = HTML_SUFFIXES | {".mhtml"} | WEB_PAGE_SUFFIXES
 HTML_RESPONSE_ERROR = "服务器返回了网页内容而非目标文件，可能需要登录、验证或链接已失效"
+X_GENERIC_TITLES = frozenset({
+    "主页 x", "home x",
+    "探索 x", "explore x",
+    "书签 x", "bookmarks x",
+    "通知 x", "notifications x",
+    "消息 x", "messages x",
+    "搜索 x", "search x",
+    "为你推荐 x", "for you x",
+    "正在关注 x", "following x",
+    "x", "twitter",
+})
+X_VIDEO_PATH_PATTERN = re.compile(r"/(?:amplify_video|ext_tw_video)/([^/]+)")
+X_GIF_PATH_PATTERN = re.compile(r"/tweet_video/([^/]+)")
+
+
+def resolveXMediaName(name: str, url: str) -> str:
+    ext = Path(name).suffix
+    stem = name[:-len(ext)] if ext else name
+    normalized = re.sub(r"^\(\d+\)\s*", "", stem.strip())
+    normalized = re.sub(r"[/_\s]+", " ", normalized).strip().lower()
+    if normalized not in X_GENERIC_TITLES:
+        return name
+
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host != "twimg.com" and not host.endswith(".twimg.com"):
+        return name
+
+    if match := X_VIDEO_PATH_PATTERN.search(parsed.path):
+        return f"X_video_{match.group(1)}{ext}"
+    if match := X_GIF_PATH_PATTERN.search(parsed.path):
+        mediaId = Path(match.group(1)).stem or match.group(1)
+        return f"X_gif_{mediaId}{ext}"
+    lastSegment = parsed.path.rstrip("/").rsplit("/", 1)[-1]
+    mediaId = Path(lastSegment).stem or lastSegment
+    return f"X_media_{mediaId}{ext}" if mediaId else name
 
 
 def isHtmlResponse(contentType: str, contentDisposition: str) -> bool:
@@ -92,6 +130,13 @@ class HttpSubworker:
 class HttpTask(Task):
     packId: str = "http"
     canEdit = True
+
+    def __post_init__(self) -> None:
+        self.name = resolveXMediaName(self.name, self.url)
+        super().__post_init__()
+
+    def setName(self, name: str) -> None:
+        super().setName(resolveXMediaName(name, self.url))
 
     def relink(self, newTask: Task) -> None:
         if newTask.packId not in {"http", "github", "zip", "ffmpeg"}:

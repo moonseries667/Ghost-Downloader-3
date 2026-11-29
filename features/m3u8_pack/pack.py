@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import m3u8
 from loguru import logger
 from mpegdash.parser import MPEGDASHParser
+from wreq import exceptions as wreqExceptions
 
 from app.client import buildClient, toEmulation
 from app.config.cfg import cfg
@@ -19,11 +20,15 @@ from app.models.pack import FeaturePack, TaskParser, FileType
 from app.models.task import PageTaskOptions, ResourceTaskOptions, Task, TaskOptions
 from app.platform.filesystem import localFilePath, toSafeFilename
 from .config import m3u8Config, m3u8Runtime
-from .task import MANIFEST_SUFFIXES, M3U8SubtitleStep, M3U8Task, M3U8TaskStep
+from .task import (
+    MANIFEST_SUFFIXES, M3U8SubtitleStep, M3U8Task, M3U8TaskStep,
+    resolveXMediaName, stripManifestSuffix,
+)
 from .vimeo import buildVimeoFiles, matchVimeoPlaylist
 
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QWidget
+    from wreq import Emulation
     from app.view.cards.draft_cards import DraftCard
     from app.view.cards.task_cards import TaskCard
     from app.view.components.option_cards import OptionCard
@@ -38,6 +43,58 @@ MANIFEST_CONTENT_TYPES = {"application/vnd.apple.mpegurl", "application/x-mpegur
                           "audio/mpegurl", "audio/x-mpegurl", "application/dash+xml"}
 # Only the tags we read: m3u8 crashes on vendor attributes in other tags, which RFC 8216 says to ignore.
 READ_TAGS = ("#EXTINF", "#EXT-X-ENDLIST", "#EXT-X-STREAM-INF", "#EXT-X-MEDIA:")
+MANIFEST_TIMEOUT = 30
+FETCH_RETRY_ATTEMPTS = 3
+FETCH_RETRY_DELAY = 0.4
+RETRYABLE_FETCH_ERRORS = (
+    OSError,
+    TimeoutError,
+    wreqExceptions.ConnectionError,
+    wreqExceptions.ConnectionResetError,
+    wreqExceptions.ProxyConnectionError,
+    wreqExceptions.TimeoutError,
+    wreqExceptions.TlsError,
+    wreqExceptions.BodyError,
+)
+
+
+async def fetchManifest(
+    url: str,
+    *,
+    emulation: Emulation | None,
+    headers: dict[str, str],
+    userAgent: str | None,
+    sourceUserAgent: str,
+) -> tuple[str, dict[str, str], str]:
+    for attempt in range(1, FETCH_RETRY_ATTEMPTS + 1):
+        client = buildClient(
+            emulation=emulation,
+            headers=headers,
+            userAgent=userAgent,
+            sourceUserAgent=sourceUserAgent,
+            timeout=MANIFEST_TIMEOUT,
+            readTimeout=MANIFEST_TIMEOUT,
+        )
+        try:
+            response = await client.get(url)
+            try:
+                response.raise_for_status()
+                body = await response.text()
+                responseHeaders = {bytes(k).decode().lower(): bytes(v).decode() for k, v in response.headers}
+                return body, responseHeaders, str(response.url)
+            finally:
+                response.close()
+        except RETRYABLE_FETCH_ERRORS as e:
+            if attempt >= FETCH_RETRY_ATTEMPTS:
+                raise
+            logger.warning(
+                "获取清单失败, 准备重试 ({}/{}): {} -> {}",
+                attempt, FETCH_RETRY_ATTEMPTS, url, repr(e),
+            )
+        finally:
+            client.close()
+        await asyncio.sleep(FETCH_RETRY_DELAY * attempt)
+    raise AssertionError("unreachable")
 
 
 def parsePlaylist(body: str, uri: str | None = None) -> m3u8.M3U8:
@@ -63,6 +120,11 @@ class M3U8Parser(TaskParser):
         url = options.url.strip()
         headers = dict(options.headers)
         outputFolder = options.outputFolder
+        emulation = toEmulation(
+            options.clientProfile or cfg.clientProfile.value,
+            options.sourceUserAgent,
+        )
+        userAgent = options.userAgent or None
 
         localPath = localFilePath(url, MANIFEST_SUFFIXES)
         if localPath is not None:
@@ -73,21 +135,13 @@ class M3U8Parser(TaskParser):
             manifestUrl = url
             responseHeaders: dict[str, str] = {}
         else:
-            emulation = toEmulation(
-                options.clientProfile or cfg.clientProfile.value,
-                options.sourceUserAgent,
+            body, responseHeaders, manifestUrl = await fetchManifest(
+                url,
+                emulation=emulation,
+                headers=headers,
+                userAgent=userAgent,
+                sourceUserAgent=options.sourceUserAgent,
             )
-            client = buildClient(emulation=emulation, headers=headers,
-                                 userAgent=options.userAgent or None,
-                                 sourceUserAgent=options.sourceUserAgent)
-            try:
-                response = await client.get(url)
-                response.raise_for_status()
-                body = await response.text()
-                responseHeaders = {bytes(k).decode().lower(): bytes(v).decode() for k, v in response.headers}
-                manifestUrl = str(response.url)
-            finally:
-                client.close()
 
         isVimeo = matchVimeoPlaylist(url)
         if isVimeo:
@@ -116,17 +170,13 @@ class M3U8Parser(TaskParser):
                 variantUrl = playlist.playlists[0].absolute_uri or ""
                 if variantUrl.lower().startswith(("http://", "https://")):
                     try:
-                        variantClient = buildClient(emulation=toEmulation(
-                            options.clientProfile or cfg.clientProfile.value,
-                            options.sourceUserAgent,
-                        ), headers=headers, userAgent=options.userAgent or None,
-                            sourceUserAgent=options.sourceUserAgent)
-                        try:
-                            variantResponse = await variantClient.get(variantUrl)
-                            variantResponse.raise_for_status()
-                            variantBody = await variantResponse.text()
-                        finally:
-                            variantClient.close()
+                        variantBody, _, _ = await fetchManifest(
+                            variantUrl,
+                            emulation=emulation,
+                            headers=headers,
+                            userAgent=userAgent,
+                            sourceUserAgent=options.sourceUserAgent,
+                        )
                         isLive = not parsePlaylist(variantBody, uri=variantUrl).is_endlist
                     except Exception as e:
                         logger.warning("取变体清单判活失败, 按点播处理: {}", repr(e))
@@ -170,10 +220,12 @@ class M3U8Parser(TaskParser):
         if name:
             suffix = Path(name).suffix
             stem = name[:-len(suffix)] if suffix.lower() in MEDIA_SUFFIXES else name
+            stem = stripManifestSuffix(stem)
             name = toSafeFilename(stem, fallback="stream")
             name = f"{name}.{extension}"
         else:
             name = f"stream.{extension}"
+        name = resolveXMediaName(name, manifestUrl or url)
 
         task = M3U8Task(
             name=name,

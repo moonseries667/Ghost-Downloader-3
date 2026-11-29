@@ -5,6 +5,7 @@
  * Built as a standalone IIFE bundle (see scripts/build.mjs).
  */
 import {findActiveMedia} from "./active-media";
+import {titleForMediaElement} from "./media-title";
 import type {VideoSessionState} from "../types";
 import {MEDIA_BUTTON_STYLE_KEY, type MediaButtonStyle} from "../../shared/types";
 
@@ -468,7 +469,7 @@ const DISMISS_ICON = `<svg viewBox="0 0 12 12" aria-hidden="true"><path fill="cu
         type: "page_download_media",
         selection: resolution.selection,
         href: location.href,
-        title: document.title,
+        title: titleForMediaElement(media),
       });
       const ok = Boolean(result?.ok);
       if (ok) {

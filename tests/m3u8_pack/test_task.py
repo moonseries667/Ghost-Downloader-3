@@ -59,3 +59,26 @@ def test_load_running_live_completes_with_output(tmp_path: Path):
 
     assert task.status == TaskStatus.COMPLETED
     assert target.read_bytes() == b"recorded-stream"
+
+
+def test_set_name_strips_manifest_suffix_before_ext():
+    task = buildTask()
+    task.setName("三目YYB (@sanmuyyb) X.m3u8.mp4")
+    assert task.name == "三目YYB (@sanmuyyb) X.mp4"
+
+    task.setName("foo.bar.mp4")
+    assert task.name == "foo.bar.mp4"
+
+
+def test_set_name_resolves_generic_x_title_with_twimg_url():
+    task = M3U8Task(
+        name="stream.mp4",
+        url="https://video.twimg.com/amplify_video/1987654321/pl/720x1280/clip.m3u8",
+        fileSize=1,
+        outputFolder=Path("."),
+    )
+    task.setName("(2) 主页 / X.m3u8.mp4")
+    assert task.name == "X_video_1987654321.mp4"
+
+    task.setName("作者 (@author) on X: \"测试\".mp4")
+    assert task.name == "作者 (@author) on X_ _测试_.mp4"

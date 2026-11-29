@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import replace
 from email.message import Message
@@ -11,6 +12,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import unquote, urlparse, parse_qs
 
 from loguru import logger
+from wreq import exceptions as wreqExceptions
 
 from app.client import buildClient, toEmulation
 from app.config.cfg import cfg
@@ -26,6 +28,7 @@ from .task import (
 
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QWidget
+    from wreq import Client
     from app.view.cards.task_cards import TaskCard
     from app.view.components.option_cards import OptionCard
 
@@ -39,6 +42,18 @@ DOWNLOADABLE_EXTENSIONS = frozenset({
     ".pdf", ".epub",
     ".apk", ".ipa",
 })
+PROBE_RETRY_ATTEMPTS = 3
+PROBE_RETRY_DELAY = 0.4
+RETRYABLE_PROBE_ERRORS = (
+    OSError,
+    TimeoutError,
+    wreqExceptions.ConnectionError,
+    wreqExceptions.ConnectionResetError,
+    wreqExceptions.ProxyConnectionError,
+    wreqExceptions.TimeoutError,
+    wreqExceptions.TlsError,
+    wreqExceptions.BodyError,
+)
 
 
 def isHtmlUrlPath(url: str) -> bool:
@@ -55,7 +70,11 @@ async def probe(options: TaskOptions) -> RemoteFile:
         options.clientProfile or cfg.clientProfile.value,
         options.sourceUserAgent,
     )
-    client = buildClient(emulation=emulation, userAgent=userAgent or None, timeout=30)
+
+    def createClient() -> Client:
+        return buildClient(emulation=emulation, userAgent=userAgent or None, timeout=30, readTimeout=30)
+
+    client: Client | None = createClient()
 
     def rangeTotal(h: dict) -> int:
         cr = h.get("content-range", "")
@@ -81,22 +100,39 @@ async def probe(options: TaskOptions) -> RemoteFile:
         return length if length > 0 else SpecialFileSize.UNKNOWN
 
     async def request(rangeValue: str = "") -> tuple[int, dict[str, str], str]:
+        nonlocal client
         probeHeaders = dict(headers)
         probeHeaders["accept-encoding"] = "identity"
         if rangeValue:
             probeHeaders["range"] = rangeValue
-        response = await client.get(url, headers=probeHeaders)
-        try:
-            status = response.status.as_int()
-            if status not in {200, 206, 416}:
-                response.raise_for_status()
-            return (
-                status,
-                {bytes(k).decode().lower(): bytes(v).decode() for k, v in response.headers},
-                str(response.url),
-            )
-        finally:
-            response.close()
+
+        for attempt in range(1, PROBE_RETRY_ATTEMPTS + 1):
+            if client is None:
+                client = createClient()
+            try:
+                response = await client.get(url, headers=probeHeaders)
+                try:
+                    status = response.status.as_int()
+                    if status not in {200, 206, 416}:
+                        response.raise_for_status()
+                    return (
+                        status,
+                        {bytes(k).decode().lower(): bytes(v).decode() for k, v in response.headers},
+                        str(response.url),
+                    )
+                finally:
+                    response.close()
+            except RETRYABLE_PROBE_ERRORS as e:
+                if attempt >= PROBE_RETRY_ATTEMPTS:
+                    raise
+                logger.warning(
+                    "探测失败, 准备重试 ({}/{}): {} -> {}",
+                    attempt, PROBE_RETRY_ATTEMPTS, url, repr(e),
+                )
+                client.close()
+                client = None
+                await asyncio.sleep(PROBE_RETRY_DELAY * attempt)
+        raise AssertionError("unreachable")
 
     try:
         statusCode, responseHeaders, finalUrl = await request("bytes=1-1")
@@ -182,7 +218,8 @@ async def probe(options: TaskOptions) -> RemoteFile:
 
         lastModified = responseHeaders.get("last-modified", "")
     finally:
-        client.close()
+        if client is not None:
+            client.close()
 
     return RemoteFile(
         name=name,
