@@ -13,10 +13,13 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QWidget
 from qfluentwidgets import ComboBoxSettingCard, RangeSettingCard, SwitchSettingCard
 
+from app.config.cfg import cfg
+from app.format import toReadableSize
 from app.models.task import TaskError, TaskOptions
 from app.services.coroutine_runner import CoroutineRunner
 from app.view.components.setting_cards import SelectFolderSettingCard
 from baidu_pack.account import BaiduAccount
+from baidu_pack.cards import BaiduDraftCard
 from baidu_pack.client import BaiduQrPollResult, BaiduQrSession
 from baidu_pack.config import baiduConfig
 from baidu_pack.pack import BaiduPack
@@ -259,3 +262,106 @@ async def test_baidu_page_share_tree_and_drive_tabs(qapp, downloadFolder):
 
     page.close()
     page.deleteLater()
+
+
+async def test_baidu_draft_card_compacts_and_restores_on_reselect(qapp, engine, downloadFolder):
+    qfluentwidgets.load(qapp)
+    task = BaiduTask(
+        name="合集",
+        url="https://pan.baidu.com/s/1DraftCard",
+        outputFolder=Path(downloadFolder),
+        fileSize=3100,
+        sourceKind="share",
+        shareKey="1DraftCard",
+        files=[
+            BaiduFile(index=0, relativePath="豆区/a.mp4", size=1000, fsId="1"),
+            BaiduFile(index=1, relativePath="豆区/b.mp4", size=2000, fsId="2"),
+            BaiduFile(index=2, relativePath="readme.txt", size=100, fsId="3"),
+        ],
+    )
+    card = BaiduDraftCard(task, engine.categoryService, engine.coroutineRunner, lambda _: None)
+
+    seenSnapshots: list[tuple[str, list[tuple[int, str, bool]]]] = []
+    dialogResponses: list[tuple[int, set[int]]] = [
+        (1, {0, 1}),
+        (0, set()),
+        (1, {0}),
+        (1, {0, 1, 2}),
+        (1, {0}),
+    ]
+
+    class FakeFileSelectDialog:
+        def __init__(self, dialogTask: BaiduTask, _categoryService, _parent=None) -> None:
+            seenSnapshots.append((
+                dialogTask.name,
+                [(file.index, file.relativePath, file.selected) for file in dialogTask.files],
+            ))
+            self._result, self._selected = dialogResponses.pop(0)
+
+        def exec(self) -> int:
+            return self._result
+
+        def selectedIndexes(self) -> set[int]:
+            return set(self._selected)
+
+        def deleteLater(self) -> None:
+            pass
+
+    try:
+        card.fileSelectDialog = FakeFileSelectDialog  # type: ignore[assignment]
+        assert card._selectFilesButton is not None
+
+        # 1. 收窄为单个文件夹
+        card._selectFilesButton.click()
+        assert task.name == "豆区"
+        assert card.nameLabel.text() == "豆区"
+        assert card.nameEdit.text() == "豆区"
+        assert [(file.index, file.relativePath) for file in task.files] == [(0, "a.mp4"), (1, "b.mp4")]
+        assert task.fileSize == 3000
+
+        # 2. 再次打开弹窗看到全列表并点取消，还原到弹窗前收窄态
+        card._selectFilesButton.click()
+        assert seenSnapshots[1] == (
+            "合集",
+            [(0, "豆区/a.mp4", True), (1, "豆区/b.mp4", True), (2, "readme.txt", False)],
+        )
+        assert task.name == "豆区"
+        assert [(file.index, file.relativePath) for file in task.files] == [(0, "a.mp4"), (1, "b.mp4")]
+        assert task.fileSize == 3000
+
+        # 3. 再次收窄为单文件
+        card._selectFilesButton.click()
+        assert task.name == "a.mp4"
+        assert card.nameLabel.text() == "a.mp4"
+        assert [(file.index, file.relativePath) for file in task.files] == [(0, "a.mp4")]
+        assert task.fileSize == 1000
+        assert card.sizeLabel.text() == toReadableSize(1000)
+
+        # 4. 再次打开恢复全选
+        card._selectFilesButton.click()
+        assert seenSnapshots[3] == (
+            "合集",
+            [(0, "豆区/a.mp4", True), (1, "豆区/b.mp4", False), (2, "readme.txt", False)],
+        )
+        assert task.name == "合集"
+        assert card.nameLabel.text() == "合集"
+        assert [(file.index, file.relativePath) for file in task.files] == [
+            (0, "豆区/a.mp4"),
+            (1, "豆区/b.mp4"),
+            (2, "readme.txt"),
+        ]
+        assert task.fileSize == 3100
+
+        # 5. 用户改名后再重选单文件，保留自定义名称
+        card.nameEdit.setText("自定义合集")
+        card._onNameEdited()
+        assert card._isCustomName is True
+        card._selectFilesButton.click()
+        assert seenSnapshots[4][0] == "自定义合集"
+        assert task.name == "自定义合集"
+        assert card.nameLabel.text() == "自定义合集"
+        assert [(file.index, file.relativePath) for file in task.files] == [(0, "a.mp4")]
+    finally:
+        cfg.isCategoryEnabled.valueChanged.disconnect(card._refreshCategoryButton)
+        card.close()
+        card.deleteLater()

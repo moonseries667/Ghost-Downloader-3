@@ -12,7 +12,7 @@ from .client import BaiduWebClient
 from .config import baiduConfig
 from .parse import extractShareEntries, parseShareUrl, toCanonicalShareUrl
 from .runtime import baiduPcsRunner, baiduPcsRuntime
-from .task import BaiduFile, BaiduTask
+from .task import BaiduFile, BaiduTask, commonFolderPrefix, stripPathPrefix
 
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QWidget
@@ -50,16 +50,23 @@ class BaiduParser(TaskParser):
         tree = await self.pack.client.fetchShareTree(ref.shareKey, ref.passcode)
         if not tree.files:
             raise TaskError("分享中没有可下载的文件")
-        name = tree.files[0].name if len(tree.files) == 1 else (tree.title or f"baidu_{ref.shareKey}")
-        files = [
-            BaiduFile(
-                index=index,
-                relativePath=entry.relativePath,
-                size=entry.size,
-                fsId=entry.fsId,
-            )
-            for index, entry in enumerate(tree.files)
-        ]
+        if len(tree.files) == 1:
+            only = tree.files[0]
+            name = only.name
+            files = [BaiduFile(index=0, relativePath=only.name, size=only.size, fsId=only.fsId)]
+        else:
+            prefix = commonFolderPrefix([entry.relativePath for entry in tree.files], maxDepth=1)
+            depth = 1 if prefix else 0
+            name = prefix[0] if prefix else (tree.title or f"baidu_{ref.shareKey}")
+            files = [
+                BaiduFile(
+                    index=index,
+                    relativePath=stripPathPrefix(entry.relativePath, depth) if depth else entry.relativePath,
+                    size=entry.size,
+                    fsId=entry.fsId,
+                )
+                for index, entry in enumerate(tree.files)
+            ]
         task = BaiduTask(
             name=name,
             url=toCanonicalShareUrl(ref),

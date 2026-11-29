@@ -532,3 +532,120 @@ async def test_partial_multi_folder_capacity_failure_resumes_only_remaining(
     assert (folder / "b.txt").read_bytes() == rootFile
     assert task.tempFolderFid == ""
     assert quarkOrigin.deleteBodies
+
+
+async def test_single_top_folder_share_unwraps_double_folder_and_title(
+    quarkOrigin, startServer, downloadFolder,
+):
+    bodyA = b"folder-a" * 30
+    bodyB = b"folder-sub-b" * 25
+    quarkOrigin.shareLists = {
+        "0": [{"fid": "dir-root", "file_name": "豆区", "size": 0, "dir": True, "share_fid_token": "tok-root"}],
+        "dir-root": [
+            shareFile("file-a", "a.mp4", len(bodyA), "tok-a"),
+            {"fid": "dir-sub", "file_name": "子目录", "size": 0, "dir": True, "share_fid_token": "tok-sub"},
+        ],
+        "dir-sub": [shareFile("file-b", "b.mp4", len(bodyB), "tok-b")],
+    }
+    root, _state = await serveBytes(startServer, {
+        "saved-file-a": bodyA,
+        "saved-file-b": bodyB,
+    })
+    quarkOrigin.downloadRoot = root
+    task = await parseShare(quarkOrigin, "https://pan.quark.cn/s/plain001", downloadFolder)
+
+    assert task.name == "豆区"
+    assert [file.relativePath for file in task.files] == ["a.mp4", "子目录/b.mp4"]
+
+    await runStep(task.steps[0])
+
+    assert (downloadFolder / "豆区" / "a.mp4").read_bytes() == bodyA
+    assert (downloadFolder / "豆区" / "子目录" / "b.mp4").read_bytes() == bodyB
+    assert not (downloadFolder / "豆区" / "豆区").exists()
+    assert not (downloadFolder / "分享标题").exists()
+
+
+async def test_single_folder_single_file_share_unwraps_to_direct_file(
+    quarkOrigin, startServer, downloadFolder,
+):
+    content = b"single-nested" * 30
+    quarkOrigin.shareLists = {
+        "0": [{"fid": "dir-root", "file_name": "豆区", "size": 0, "dir": True, "share_fid_token": "tok-root"}],
+        "dir-root": [shareFile("file-a", "a.mp4", len(content), "tok-a")],
+    }
+    root, _state = await serveBytes(startServer, {"saved-file-a": content})
+    quarkOrigin.downloadRoot = root
+    task = await parseShare(quarkOrigin, "https://pan.quark.cn/s/plain001", downloadFolder)
+
+    assert task.name == "a.mp4"
+    assert [file.relativePath for file in task.files] == ["a.mp4"]
+    assert task.isOutputFolder is False
+
+    await runStep(task.steps[0])
+
+    assert (downloadFolder / "a.mp4").read_bytes() == content
+    assert not (downloadFolder / "豆区").exists()
+    assert not (downloadFolder / "分享标题").exists()
+
+
+async def test_compact_selection_for_multi_top_level_share(quarkOrigin, startServer, downloadFolder):
+    bodyA = b"a" * 100
+    bodyB = b"b" * 200
+    bodyC = b"c" * 30
+    bodyRoot = b"r" * 40
+    quarkOrigin.shareLists = {
+        "0": [
+            {"fid": "dir-docs", "file_name": "docs", "size": 0, "dir": True, "share_fid_token": "tok-docs"},
+            shareFile("file-root", "root.txt", len(bodyRoot), "tok-root"),
+        ],
+        "dir-docs": [
+            shareFile("file-a", "a.mp4", len(bodyA), "tok-a"),
+            {"fid": "dir-sub", "file_name": "sub", "size": 0, "dir": True, "share_fid_token": "tok-sub"},
+        ],
+        "dir-sub": [
+            shareFile("file-b", "b.mp4", len(bodyB), "tok-b"),
+            shareFile("file-c", "c.srt", len(bodyC), "tok-c"),
+        ],
+    }
+
+    taskSingle = await parseShare(quarkOrigin, "https://pan.quark.cn/s/plain001", downloadFolder)
+    taskSingle.setSelection([1])
+    assert taskSingle.compactSelection() is True
+    assert taskSingle.name == "b.mp4"
+    assert [(f.index, f.relativePath) for f in taskSingle.files] == [(1, "b.mp4")]
+    assert [step.fileIndex for step in taskSingle.steps] == [1]
+    assert taskSingle.fileSize == len(bodyB)
+    assert taskSingle.toFilePath(1) == downloadFolder / "b.mp4"
+
+    taskFolder = await parseShare(quarkOrigin, "https://pan.quark.cn/s/plain001", downloadFolder)
+    taskFolder.setSelection([0, 1, 2])
+    assert taskFolder.compactSelection() is True
+    assert taskFolder.name == "docs"
+    assert [(f.index, f.relativePath) for f in taskFolder.files] == [
+        (0, "a.mp4"), (1, "sub/b.mp4"), (2, "sub/c.srt"),
+    ]
+    assert [step.fileIndex for step in taskFolder.steps] == [0, 1, 2]
+    assert taskFolder.fileSize == len(bodyA) + len(bodyB) + len(bodyC)
+    assert taskFolder.toFilePath(1) == downloadFolder / "docs" / "sub" / "b.mp4"
+
+    taskDeep = await parseShare(quarkOrigin, "https://pan.quark.cn/s/plain001", downloadFolder)
+    taskDeep.setSelection([1, 2])
+    assert taskDeep.compactSelection() is True
+    assert taskDeep.name == "sub"
+    assert [(f.index, f.relativePath) for f in taskDeep.files] == [(1, "b.mp4"), (2, "c.srt")]
+    assert [step.fileIndex for step in taskDeep.steps] == [1, 2]
+    assert taskDeep.fileSize == len(bodyB) + len(bodyC)
+    assert taskDeep.toFilePath(2) == downloadFolder / "sub" / "c.srt"
+
+    taskMixed = await parseShare(quarkOrigin, "https://pan.quark.cn/s/plain001", downloadFolder)
+    taskMixed.setSelection([0, 3])
+    assert taskMixed.compactSelection() is False
+    assert taskMixed.name == "分享标题"
+    assert [f.relativePath for f in taskMixed.files] == ["docs/a.mp4", "docs/sub/b.mp4", "docs/sub/c.srt", "root.txt"]
+    assert [step.fileIndex for step in taskMixed.steps] == [0, 1, 2, 3]
+
+    root, _state = await serveBytes(startServer, {"saved-file-b": bodyB})
+    quarkOrigin.downloadRoot = root
+    taskSingle.client = bindClient(quarkOrigin)
+    await runStep(taskSingle.steps[0])
+    assert (downloadFolder / "b.mp4").read_bytes() == bodyB

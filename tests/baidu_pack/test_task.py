@@ -11,6 +11,7 @@ from app.models.pack import PackServices
 from app.models.task import TaskStatus
 from baidu_pack.pack import BaiduPack
 from baidu_pack.runtime import BaiduDownloadProgress, BaiduDriveEntry, TEMP_ROOT_DIR
+from baidu_pack.share_tree import ShareSelectionEntry, ShareSelectionQueue
 from baidu_pack.task import BaiduFile, BaiduTask, buildDriveTask
 
 
@@ -197,3 +198,105 @@ def test_find_downloaded_file_rejects_partial_with_downloading_marker(tmp_path):
 
     (staging / "movie.mkv.BaiduPCS-Go-downloading").unlink()
     assert findDownloadedFile(staging, file) == staging / "movie.mkv"
+
+
+def makeMultiShareTask() -> BaiduTask:
+    return BaiduTask(
+        name="合集",
+        url="https://pan.baidu.com/s/1Multi?pwd=ab12",
+        outputFolder=Path("."),
+        fileSize=360,
+        sourceKind="share",
+        shareKey="1Multi",
+        passcode="ab12",
+        files=[
+            BaiduFile(index=0, relativePath="豆区/a.mp4", size=100, fsId="101"),
+            BaiduFile(index=1, relativePath="豆区/子目录/b.mp4", size=200, fsId="102"),
+            BaiduFile(index=2, relativePath="readme.txt", size=60, fsId="103"),
+        ],
+    )
+
+
+def test_compact_selection_cases():
+    singleFileTask = makeMultiShareTask()
+    singleFileTask.setSelection({1})
+    assert singleFileTask.compactSelection() is True
+    assert singleFileTask.name == "b.mp4"
+    assert [(file.index, file.relativePath) for file in singleFileTask.files] == [(1, "b.mp4")]
+    assert singleFileTask.fileSize == 200
+    assert singleFileTask.isOutputFolder is False
+
+    singleFolderTask = makeMultiShareTask()
+    singleFolderTask.setSelection({0, 1})
+    assert singleFolderTask.compactSelection() is True
+    assert singleFolderTask.name == "豆区"
+    assert [(file.index, file.relativePath) for file in singleFolderTask.files] == [
+        (0, "a.mp4"),
+        (1, "子目录/b.mp4"),
+    ]
+    assert singleFolderTask.fileSize == 300
+    assert singleFolderTask.isOutputFolder is True
+
+    deepFolderTask = BaiduTask(
+        name="总包",
+        url="https://pan.baidu.com/s/1Deep",
+        outputFolder=Path("."),
+        fileSize=400,
+        sourceKind="share",
+        shareKey="1Deep",
+        files=[
+            BaiduFile(index=0, relativePath="合集/豆区/第一季/01.mp4", size=150, fsId="201"),
+            BaiduFile(index=1, relativePath="合集/豆区/第一季/02.mp4", size=150, fsId="202"),
+            BaiduFile(index=2, relativePath="合集/说明.txt", size=100, fsId="203"),
+        ],
+    )
+    deepFolderTask.setSelection({0, 1})
+    assert deepFolderTask.compactSelection() is True
+    assert deepFolderTask.name == "第一季"
+    assert [(file.index, file.relativePath) for file in deepFolderTask.files] == [
+        (0, "01.mp4"),
+        (1, "02.mp4"),
+    ]
+    assert deepFolderTask.fileSize == 300
+
+    mixedTask = makeMultiShareTask()
+    mixedTask.setSelection({0, 2})
+    assert mixedTask.compactSelection() is False
+    assert mixedTask.name == "合集"
+    assert [file.relativePath for file in mixedTask.files] == ["豆区/a.mp4", "豆区/子目录/b.mp4", "readme.txt"]
+
+
+async def test_single_folder_share_transfers_without_double_wrapping_and_queue_rolls_back(engine, downloadFolder):
+    runner = FakeTaskRunner()
+    task = makeMultiShareTask()
+    task.runner = runner
+
+    addedTasks: list[BaiduTask] = []
+    pack = BaiduPack(PackServices(coroutineRunner=engine.coroutineRunner, speedMeter=engine.speedMeter))
+    pack.runner = runner
+    pack.addTask = addedTasks.append  # type: ignore[method-assign]
+
+    queue = ShareSelectionQueue(pack)
+    queue._entries = [ShareSelectionEntry(shareKey="1Multi", passcode="ab12", status="ready", task=task, selectedIndexes={0, 1})]
+
+    # addTask 抛异常时必须回滚任务快照
+    def failOnce(_task: BaiduTask) -> None:
+        raise RuntimeError("boom")
+
+    pack.addTask = failOnce  # type: ignore[method-assign]
+    assert queue.submitSelected(downloadFolder) == 0
+    assert queue._entries[0].status == "ready"
+    assert task.name == "合集"
+    assert [file.relativePath for file in task.files] == ["豆区/a.mp4", "豆区/子目录/b.mp4", "readme.txt"]
+    assert task.fileSize == 360
+
+    pack.addTask = addedTasks.append  # type: ignore[method-assign]
+    assert queue.submitSelected(downloadFolder) == 1
+    queuedTask = addedTasks[0]
+    queuedTask.setStatus(TaskStatus.RUNNING)
+    await queuedTask.run(lambda _b: None, noopLimit)
+
+    assert queuedTask.status == TaskStatus.COMPLETED
+    assert (downloadFolder / "豆区" / "a.mp4").is_file()
+    assert (downloadFolder / "豆区" / "子目录" / "b.mp4").is_file()
+    assert not (downloadFolder / "豆区" / "豆区").exists()

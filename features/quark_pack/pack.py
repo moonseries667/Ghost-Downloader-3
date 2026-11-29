@@ -8,7 +8,7 @@ from app.models.task import Task, TaskError, TaskOptions
 from .account import QuarkAccount
 from .config import quarkConfig
 from .parse import extractShareEntries, parseShareUrl, toCanonicalShareUrl
-from .task import QuarkFile, QuarkTask
+from .task import QuarkFile, QuarkTask, commonFolderPrefix, stripPathPrefix
 
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QWidget
@@ -47,19 +47,27 @@ class QuarkParser(TaskParser):
         if not tree.files:
             raise TaskError("分享中没有可下载的文件")
         if len(tree.files) == 1:
-            name = tree.files[0].name
+            only = tree.files[0]
+            name = only.name
+            paths = [only.name]
         else:
-            name = tree.title or f"quark_{ref.pwdId}"
+            prefix = commonFolderPrefix([entry.relativePath for entry in tree.files], maxDepth=1)
+            if prefix:
+                name = prefix[0]
+                paths = [stripPathPrefix(entry.relativePath, 1) for entry in tree.files]
+            else:
+                name = tree.title or f"quark_{ref.pwdId}"
+                paths = [entry.relativePath for entry in tree.files]
         files = [
             QuarkFile(
                 index=index,
-                relativePath=entry.relativePath,
+                relativePath=path,
                 size=entry.size,
                 fid=entry.fid,
                 pdirFid=entry.pdirFid,
                 shareFidToken=entry.shareFidToken,
             )
-            for index, entry in enumerate(tree.files)
+            for index, (entry, path) in enumerate(zip(tree.files, paths))
         ]
         task = QuarkTask(
             name=name,

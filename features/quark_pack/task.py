@@ -20,6 +20,36 @@ PAN_ORIGIN = "https://pan.quark.cn"
 LINK_RETRY_LIMIT = 2
 
 
+def toPathParts(relativePath: str) -> list[str]:
+    return [part for part in str(relativePath or "").replace("\\", "/").split("/") if part]
+
+
+def commonFolderPrefix(paths: list[str], *, maxDepth: int | None = None) -> list[str]:
+    if not paths or (maxDepth is not None and maxDepth <= 0):
+        return []
+    foldersList = [toPathParts(path)[:-1] for path in paths]
+    limit = min(len(folders) for folders in foldersList)
+    if maxDepth is not None:
+        limit = min(limit, maxDepth)
+    prefix: list[str] = []
+    for index in range(limit):
+        segment = foldersList[0][index]
+        if all(folders[index] == segment for folders in foldersList[1:]):
+            prefix.append(segment)
+        else:
+            break
+    return prefix
+
+
+def stripPathPrefix(relativePath: str, depth: int) -> str:
+    parts = toPathParts(relativePath)
+    if depth <= 0:
+        return "/".join(parts)
+    if depth >= len(parts):
+        return parts[-1] if parts else ""
+    return "/".join(parts[depth:])
+
+
 @dataclass(kw_only=True)
 class QuarkFile(TaskFile):
     fid: str = ""
@@ -173,6 +203,37 @@ class QuarkTask(Task):
             for file in self.files:
                 file.savedFid = ""
         return super().reset()
+
+    def compactSelection(self, *, preserveName: bool = False) -> bool:
+        selected = [file for file in self.files if file.selected]
+        if not selected or len(selected) == len(self.files):
+            return False
+        if len(selected) == 1:
+            only = selected[0]
+            parts = toPathParts(only.relativePath)
+            if parts:
+                only.relativePath = parts[-1]
+            self.files = [only]
+            self.steps = [step for step in self.steps if step.fileIndex == only.index]
+            if not preserveName:
+                self.setName(only.relativePath)
+            self.fileSize = only.size
+            self.updateStatus()
+            return True
+        prefix = commonFolderPrefix([file.relativePath for file in selected])
+        if not prefix:
+            return False
+        depth = len(prefix)
+        for file in selected:
+            file.relativePath = stripPathPrefix(file.relativePath, depth)
+        keptIndexes = {file.index for file in selected}
+        self.files = selected
+        self.steps = [step for step in self.steps if step.fileIndex in keptIndexes]
+        if not preserveName:
+            self.setName(prefix[-1])
+        self.fileSize = sum(file.size for file in selected)
+        self.updateStatus()
+        return True
 
     async def run(
         self,

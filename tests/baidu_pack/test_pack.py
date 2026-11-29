@@ -70,13 +70,67 @@ async def test_feature_service_routes_baidu_before_http_readonly(engine, httpPac
     assert task.packId == "baidu"
     assert task.shareKey == "1BaiduDemo01"
     assert task.passcode == "ab12"
-    assert [file.relativePath for file in task.files] == ["示例目录/a.pdf", "示例目录/b.mp4"]
+    assert task.name == "示例目录"
+    assert [file.relativePath for file in task.files] == ["a.pdf", "b.mp4"]
     assert called == [("1BaiduDemo01", "ab12")]
     assert pack.taskCardClass(task) is BaiduTaskCard
     assert pack.draftCardClass(task) is BaiduDraftCard
     assert BaiduParser.priority == 66
     assert BaiduParser.priority < httpPack.parsers[0].priority
     assert engine.featureService.matchPassive("https://pan.baidu.com/s/1BaiduDemo01?pwd=ab12")
+
+
+async def test_baidu_parser_unwraps_single_folder_or_single_file_only_at_top_level(engine, downloadFolder):
+    pack = BaiduPack(PackServices(
+        coroutineRunner=engine.coroutineRunner,
+        speedMeter=engine.speedMeter,
+    ))
+    trees = {
+        "1NestedDir": BaiduShareTree(
+            title="其他标题",
+            shareKey="1NestedDir",
+            files=[
+                BaiduShareEntry("1", "01.mp4", 100, False, "/示例目录/第一季/01.mp4", "示例目录/第一季/01.mp4"),
+                BaiduShareEntry("2", "02.mp4", 200, False, "/示例目录/第一季/02.mp4", "示例目录/第一季/02.mp4"),
+            ],
+        ),
+        "1SingleInDir": BaiduShareTree(
+            title="豆区",
+            shareKey="1SingleInDir",
+            files=[
+                BaiduShareEntry("3", "a.mp4", 300, False, "/豆区/a.mp4", "豆区/a.mp4"),
+            ],
+        ),
+        "1MixedRoot": BaiduShareTree(
+            title="合集包",
+            shareKey="1MixedRoot",
+            files=[
+                BaiduShareEntry("4", "guide.pdf", 400, False, "/文档/guide.pdf", "文档/guide.pdf"),
+                BaiduShareEntry("5", "readme.txt", 50, False, "/readme.txt", "readme.txt"),
+            ],
+        ),
+    }
+
+    async def fakeFetchShareTree(shareKey: str, passcode: str = "") -> BaiduShareTree:
+        return trees[shareKey]
+
+    pack.client.fetchShareTree = fakeFetchShareTree  # type: ignore[method-assign]
+    parser = BaiduParser(pack)
+
+    nestedTask = await parser.parse(TaskOptions(url="https://pan.baidu.com/s/1NestedDir", outputFolder=downloadFolder))
+    assert nestedTask.name == "示例目录"
+    assert [file.relativePath for file in nestedTask.files] == ["第一季/01.mp4", "第一季/02.mp4"]
+    assert nestedTask.isOutputFolder is True
+
+    singleTask = await parser.parse(TaskOptions(url="https://pan.baidu.com/s/1SingleInDir", outputFolder=downloadFolder))
+    assert singleTask.name == "a.mp4"
+    assert [file.relativePath for file in singleTask.files] == ["a.mp4"]
+    assert singleTask.isOutputFolder is False
+
+    mixedTask = await parser.parse(TaskOptions(url="https://pan.baidu.com/s/1MixedRoot", outputFolder=downloadFolder))
+    assert mixedTask.name == "合集包"
+    assert [file.relativePath for file in mixedTask.files] == ["文档/guide.pdf", "readme.txt"]
+    assert mixedTask.isOutputFolder is True
 
 
 async def test_account_qr_cookie_credentials_and_logout_flow():

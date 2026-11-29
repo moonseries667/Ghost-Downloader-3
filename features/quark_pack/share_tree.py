@@ -133,11 +133,26 @@ class ShareSelectionQueue:
         for entry in self._entries:
             if entry.status != "ready" or entry.task is None or not entry.selectedIndexes:
                 continue
-            entry.task.outputFolder = Path(folder)
-            entry.task.setSelection(entry.selectedIndexes)
+            task = entry.task
+            originalName = task.name
+            originalFiles = [(file, file.relativePath, file.selected) for file in task.files]
+            originalSteps = list(task.steps)
+            originalFileSize = task.fileSize
+
+            task.outputFolder = Path(folder)
+            task.setSelection(entry.selectedIndexes)
+            task.compactSelection()
             try:
-                self._pack.addTask(entry.task)
+                self._pack.addTask(task)
             except Exception as error:
+                task.name = originalName
+                task.files = [file for file, _, _ in originalFiles]
+                for file, relativePath, selected in originalFiles:
+                    file.relativePath = relativePath
+                    file.selected = selected
+                task.steps = originalSteps
+                task.fileSize = originalFileSize
+                task.updateStatus()
                 logger.warning("夸克任务加入下载队列失败 {}: {}", entry.pwdId, error)
                 continue
             entry.status = "queued"

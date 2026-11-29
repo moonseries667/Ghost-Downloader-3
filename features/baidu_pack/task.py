@@ -37,6 +37,36 @@ class BaiduFile(TaskFile):
     remotePath: str = ""
 
 
+def toPathParts(relativePath: str) -> list[str]:
+    return [part for part in str(relativePath or "").replace("\\", "/").split("/") if part and part != "."]
+
+
+def commonFolderPrefix(paths: list[str], *, maxDepth: int | None = None) -> list[str]:
+    if not paths or (maxDepth is not None and maxDepth <= 0):
+        return []
+    folderList = [toPathParts(path)[:-1] for path in paths]
+    if any(not folders for folders in folderList):
+        return []
+    limit = min(len(folders) for folders in folderList)
+    if maxDepth is not None:
+        limit = min(limit, maxDepth)
+    prefix: list[str] = []
+    for index in range(limit):
+        segment = folderList[0][index]
+        if all(folders[index] == segment for folders in folderList[1:]):
+            prefix.append(segment)
+        else:
+            break
+    return prefix
+
+
+def stripPathPrefix(relativePath: str, depth: int) -> str:
+    parts = toPathParts(relativePath)
+    if depth <= 0:
+        return "/".join(parts)
+    return "/".join(parts[depth:])
+
+
 def buildDriveTask(
     entries: list[BaiduDriveEntry] | list[tuple[BaiduDriveEntry, str]],
     outputFolder: Path,
@@ -250,6 +280,34 @@ class BaiduTask(Task):
                 step.status = TaskStatus.WAITING
                 step.progress = 0
         self.updateStatus()
+
+    def compactSelection(self, *, preserveName: bool = False) -> bool:
+        selected = [file for file in self.files if file.selected]
+        if not selected or len(selected) == len(self.files):
+            return False
+        if len(selected) == 1:
+            only = selected[0]
+            parts = toPathParts(only.relativePath)
+            if parts:
+                only.relativePath = parts[-1]
+            self.files = [only]
+            if not preserveName:
+                self.setName(only.relativePath)
+            self.fileSize = only.size
+            self.updateStatus()
+            return True
+        prefix = commonFolderPrefix([file.relativePath for file in selected])
+        if not prefix:
+            return False
+        depth = len(prefix)
+        for file in selected:
+            file.relativePath = stripPathPrefix(file.relativePath, depth)
+        self.files = selected
+        if not preserveName:
+            self.setName(prefix[-1])
+        self.fileSize = sum(file.size for file in selected)
+        self.updateStatus()
+        return True
 
     def reset(self) -> TaskStatus:
         if self.sourceKind == "share":

@@ -16,10 +16,13 @@ from qfluentwidgets import (
     FluentIcon, MessageBox, RangeSettingCard, SimpleCardWidget, SwitchSettingCard, Theme,
 )
 
+from app.config.cfg import cfg
+from app.format import toReadableSize
 from app.models.task import TaskError, TaskOptions
 from app.services.coroutine_runner import CoroutineRunner
 from app.view.components.scroll_area import ScrollArea
 from quark_pack.account import QR_LOGIN_SUCCESS, QuarkAccount
+from quark_pack.cards import QuarkDraftCard
 from quark_pack.config import quarkConfig
 from quark_pack.page import QuarkPage
 from quark_pack.pack import QuarkPack
@@ -550,3 +553,140 @@ async def test_clean_temp_without_idle_folder_skips_confirm(config, quarkOrigin,
     assert contents == []
     assert quarkOrigin.deleteBodies == []
     assert page.cleanTempButton.isEnabled()
+
+
+def test_quark_draft_card_reselect_compacts_and_allows_reopening_full_tree(
+    config, engine, tmp_path, qtbot, monkeypatch,
+):
+    files = [
+        QuarkFile(index=0, relativePath="docs/a.mp4", size=100),
+        QuarkFile(index=1, relativePath="docs/sub/b.mp4", size=200),
+        QuarkFile(index=2, relativePath="readme.txt", size=50),
+    ]
+    task = QuarkTask(
+        name="合集",
+        url="https://pan.quark.cn/s/ok001",
+        outputFolder=tmp_path,
+        fileSize=350,
+        sourceKind="share",
+        pwdId="ok001",
+        files=files,
+    )
+    script: list[tuple[int, set[int]]] = []
+    seenSnapshots: list[tuple[str, list[tuple[int, str, bool]]]] = []
+
+    class FakeFileSelectDialog:
+        def __init__(self, targetTask, _categoryService, _parent=None) -> None:
+            seenSnapshots.append((
+                targetTask.name,
+                [(f.index, f.relativePath, f.selected) for f in targetTask.files],
+            ))
+            self._result, self._selected = script.pop(0)
+
+        def exec(self) -> int:
+            return self._result
+
+        def selectedIndexes(self) -> set[int]:
+            return set(self._selected)
+
+        def deleteLater(self) -> None:
+            pass
+
+    monkeypatch.setattr(QuarkDraftCard, "fileSelectDialog", FakeFileSelectDialog)
+    card = QuarkDraftCard(task, engine.categoryService, engine.coroutineRunner, lambda _: None)
+    qtbot.addWidget(card)
+    try:
+        script.append((int(QDialog.DialogCode.Accepted), {2}))
+        card._onSelectFilesClicked()
+        assert task.name == "readme.txt"
+        assert [(f.index, f.relativePath) for f in task.files] == [(2, "readme.txt")]
+        assert [s.fileIndex for s in task.steps] == [2]
+        assert card.nameLabel.text() == "readme.txt"
+        assert card.nameEdit.text() == "readme.txt"
+        assert card.sizeLabel.text() == toReadableSize(50)
+
+        script.append((int(QDialog.DialogCode.Rejected), {0}))
+        card._onSelectFilesClicked()
+        assert seenSnapshots[-1] == (
+            "合集",
+            [(0, "docs/a.mp4", False), (1, "docs/sub/b.mp4", False), (2, "readme.txt", True)],
+        )
+        assert task.name == "readme.txt"
+        assert [(f.index, f.relativePath) for f in task.files] == [(2, "readme.txt")]
+        assert [s.fileIndex for s in task.steps] == [2]
+
+        script.append((int(QDialog.DialogCode.Accepted), {0, 1}))
+        card._onSelectFilesClicked()
+        assert task.name == "docs"
+        assert [(f.index, f.relativePath) for f in task.files] == [(0, "a.mp4"), (1, "sub/b.mp4")]
+        assert [s.fileIndex for s in task.steps] == [0, 1]
+        assert card.nameLabel.text() == "docs"
+
+        script.append((int(QDialog.DialogCode.Accepted), {0, 1, 2}))
+        card._onSelectFilesClicked()
+        assert task.name == "合集"
+        assert [(f.index, f.relativePath) for f in task.files] == [
+            (0, "docs/a.mp4"), (1, "docs/sub/b.mp4"), (2, "readme.txt"),
+        ]
+        assert [s.fileIndex for s in task.steps] == [0, 1, 2]
+        assert card.nameLabel.text() == "合集"
+
+        card.nameEdit.setText("自定义目录")
+        card._onNameEdited()
+        script.append((int(QDialog.DialogCode.Accepted), {0}))
+        card._onSelectFilesClicked()
+        assert task.name == "自定义目录"
+        assert card.nameLabel.text() == "自定义目录"
+        assert [(f.index, f.relativePath) for f in task.files] == [(0, "a.mp4")]
+    finally:
+        cfg.isCategoryEnabled.valueChanged.disconnect(card._refreshCategoryButton)
+
+
+async def test_submit_selected_compacts_single_file_and_folder_and_rolls_back_on_error(config, tmp_path):
+    pack = buildFakePack()
+    queue = ShareSelectionQueue(pack)
+    assert queue.setEntries(
+        "https://pan.quark.cn/s/ok001 提取码：aaaa\nhttps://pan.quark.cn/s/ok003 提取码：bbbb"
+    )
+    queue.startParse(tmp_path)
+    await waitUi(lambda: not queue.isBusy)
+
+    queue.setSelectedIndexes("ok001", {0, 1})
+    queue.setSelectedIndexes("ok003", {0})
+    assert queue.submitSelected(tmp_path) == 2
+
+    folderTask, fileTask = pack.tasks
+    assert folderTask.name == "docs"
+    assert [(f.index, f.relativePath) for f in folderTask.files] == [(0, "a.mp4"), (1, "ad.txt")]
+    assert [s.fileIndex for s in folderTask.steps] == [0, 1]
+    assert folderTask.fileSize == 110
+
+    assert fileTask.name == "x.mkv"
+    assert [(f.index, f.relativePath) for f in fileTask.files] == [(0, "x.mkv")]
+    assert [s.fileIndex for s in fileTask.steps] == [0]
+    assert fileTask.fileSize == 500
+
+    rollbackPack = buildFakePack()
+    rollbackQueue = ShareSelectionQueue(rollbackPack)
+    assert rollbackQueue.setEntries("https://pan.quark.cn/s/ok001 提取码：aaaa")
+    rollbackQueue.startParse(tmp_path)
+    await waitUi(lambda: not rollbackQueue.isBusy)
+
+    entry = rollbackQueue.entryById("ok001")
+    assert entry is not None and entry.task is not None
+    entry.task.fileSize = sum(f.size for f in entry.task.files)
+    rollbackQueue.setSelectedIndexes("ok001", {0})
+
+    def failAdd(_task) -> None:
+        raise RuntimeError("boom")
+
+    rollbackPack.addTask = failAdd
+    assert rollbackQueue.submitSelected(tmp_path) == 0
+    assert entry.status == "ready"
+    assert entry.task.name == "ok001"
+    assert [f.relativePath for f in entry.task.files] == [
+        "docs/a.mp4", "docs/ad.txt", "b.mp4", "ad_banner.txt",
+    ]
+    assert [s.fileIndex for s in entry.task.steps] == [0, 1, 2, 3]
+    assert entry.task.fileSize == 330
+    assert entry.task.selectedIndexes == {0, 1, 2, 3}

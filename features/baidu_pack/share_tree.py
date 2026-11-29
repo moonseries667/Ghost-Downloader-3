@@ -133,12 +133,27 @@ class ShareSelectionQueue:
         for entry in self._entries:
             if entry.status != "ready" or entry.task is None or not entry.selectedIndexes:
                 continue
-            entry.task.outputFolder = Path(folder)
-            entry.task.setSelection(entry.selectedIndexes)
+            task = entry.task
+            originalName = task.name
+            originalOutputFolder = task.outputFolder
+            originalFiles = list(task.files)
+            originalFileStates = [(file, file.relativePath, file.selected) for file in originalFiles]
+            originalFileSize = task.fileSize
+            task.outputFolder = Path(folder)
+            task.setSelection(entry.selectedIndexes)
+            task.compactSelection()
             try:
-                self._pack.addTask(entry.task)
+                self._pack.addTask(task)
             except Exception as error:
                 logger.warning("百度网盘任务加入下载队列失败 {}: {}", entry.shareKey, error)
+                task.name = originalName
+                task.outputFolder = originalOutputFolder
+                task.files = originalFiles
+                for file, relativePath, selected in originalFileStates:
+                    file.relativePath = relativePath
+                    file.selected = selected
+                task.fileSize = originalFileSize
+                task.updateStatus()
                 continue
             entry.status = "queued"
             count += 1
