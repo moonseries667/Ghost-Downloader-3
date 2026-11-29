@@ -6,7 +6,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, unquote, urlencode
 from uuid import uuid4
 
 from app.client import buildClient
@@ -24,7 +24,7 @@ BAIDU_WEB_UA = (
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
-PASSCODE_ERRNOS = {-9, -12, -62}
+PASSCODE_ERRNOS = {-9, -12, 9019}
 EXPIRED_ERRNOS = {-7, 105, 145, 2}
 JSONP_WRAPPER_PATTERN = re.compile(r"^[A-Za-z0-9_$.]+\((.*)\)\s*;?\s*$", re.DOTALL)
 
@@ -169,12 +169,22 @@ def toInt(value: object) -> int:
 def toShareApiError(errno: int, message: str = "") -> TaskError:
     if errno == -62:
         return TaskError("百度分享触发安全验证，请稍后再试", kind="rate_limit")
-    if errno in (-9, -12):
+    if errno in PASSCODE_ERRNOS:
         return TaskError("提取码错误或需要输入提取码", kind="passcode")
     if errno in EXPIRED_ERRNOS:
         return TaskError("分享链接已失效或已取消", kind="expired")
     detail = message.strip() or f"errno={errno}"
     return TaskError("百度分享解析失败：{detail}", detail=detail)
+
+
+def toHeaderText(value: object) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, memoryview):
+        return value.tobytes().decode("utf-8", errors="ignore")
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", errors="ignore")
+    return str(value)
 
 
 def toGid() -> str:
@@ -205,16 +215,12 @@ async def defaultHttpRequest(
             headerMap: dict[str, list[str]] = {}
             rawHeaders = response.headers
             if hasattr(rawHeaders, "get_all"):
-                keys = {str(k).lower() for k in rawHeaders.keys()}
+                keys = {toHeaderText(k).lower() for k in rawHeaders.keys()}
                 for key in keys:
-                    headerMap[key] = [
-                        v.decode("utf-8", errors="ignore") if isinstance(v, bytes) else str(v)
-                        for v in rawHeaders.get_all(key)
-                    ]
+                    headerMap[key] = [toHeaderText(v) for v in rawHeaders.get_all(key)]
             else:
                 for key, value in dict(rawHeaders).items():
-                    decoded = value.decode("utf-8", errors="ignore") if isinstance(value, bytes) else str(value)
-                    headerMap.setdefault(str(key).lower(), []).append(decoded)
+                    headerMap.setdefault(toHeaderText(key).lower(), []).append(toHeaderText(value))
             return HttpResponseData(
                 status=int(response.status.as_int() if hasattr(response.status, "as_int") else response.status),
                 body=bytes(rawBody),
@@ -267,7 +273,8 @@ class BaiduWebClient:
         randsk = str(payload.get("randsk") or "").strip()
         if not randsk:
             randsk = extractCookieValue(response.cookies, "BDCLND")
-        return randsk
+        # 百度返回的 randsk/BDCLND 已做 URL 编码，先还原以免后续查询与 Cookie 双重编码
+        return unquote(randsk) if randsk else ""
 
     async def fetchShareList(
         self,
@@ -279,6 +286,7 @@ class BaiduWebClient:
         num: int = PAGE_SIZE,
     ) -> tuple[list[dict], str]:
         ref = BaiduShareRef(toNormalizedShareKey(shareKey) or shareKey)
+        decodedRandsk = unquote(randsk.strip()) if randsk else ""
         params: dict[str, str] = {
             "shorturl": ref.shortKey,
             "page": str(page),
@@ -295,15 +303,15 @@ class BaiduWebClient:
             params["dir"] = remoteDir
         else:
             params["root"] = "1"
-        if randsk:
-            params["sekey"] = randsk
+        if decodedRandsk:
+            params["sekey"] = decodedRandsk
         url = f"{PAN_BASE}/share/list?{urlencode(params)}"
         headers = {
             "referer": f"{PAN_BASE}/s/{ref.shareKey}",
             "x-requested-with": "XMLHttpRequest",
         }
-        if randsk:
-            headers["cookie"] = f"BDCLND={quote(randsk, safe='')}"
+        if decodedRandsk:
+            headers["cookie"] = f"BDCLND={quote(decodedRandsk, safe='')}"
         response = await self._request("GET", url, headers=headers)
         if response.status >= 400:
             raise TaskError("读取百度分享文件列表失败（HTTP {status}）", status=response.status)
@@ -314,7 +322,8 @@ class BaiduWebClient:
         items = payload.get("list")
         if not isinstance(items, list):
             items = []
-        title = str(payload.get("title") or "").strip()
+        rawTitle = str(payload.get("title") or "").strip()
+        title = posixpath.basename(rawTitle.rstrip("/")) if rawTitle else ""
         return [item for item in items if isinstance(item, dict)], title
 
     async def fetchShareTree(self, shareKey: str, passcode: str = "") -> BaiduShareTree:

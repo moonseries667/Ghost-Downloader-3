@@ -12,6 +12,7 @@ from baidu_pack.client import (
     extractCookieValue,
     mergeCookies,
     normalizeCookie,
+    toHeaderText,
     toMaskedCookie,
 )
 
@@ -51,17 +52,19 @@ async def test_fetch_share_tree_readonly_recursive_and_paginated():
 
         if parsed.path == "/share/verify":
             assert body is not None and b"pwd=ab12" in body
-            return jsonResponse({"errno": 0, "randsk": "rand-token-xyz"})
+            return jsonResponse({"errno": 0, "randsk": "abc%2Fdef%2Bghi%3D"})
 
         if parsed.path == "/share/list":
-            assert "BDCLND=rand-token-xyz" in headers.get("cookie", "")
+            assert headers.get("cookie") == "BDCLND=abc%2Fdef%2Bghi%3D"
+            assert query.get("sekey") == ["abc/def+ghi="]
+            assert "%252F" not in parsed.query
             remoteDir = (query.get("dir") or [""])[0]
             page = int((query.get("page") or ["1"])[0])
             if not remoteDir:
                 if page == 1:
                     return jsonResponse({
                         "errno": 0,
-                        "title": "合集包",
+                        "title": "/合集包",
                         "list": [
                             {"fs_id": 1001, "server_filename": "文档", "isdir": 1, "size": 0, "path": "/文档"},
                             {"fs_id": 1002, "server_filename": "readme.txt", "isdir": 0, "size": 128, "path": "/readme.txt"},
@@ -98,6 +101,14 @@ async def test_verify_share_maps_passcode_and_expired_errors():
         await client.fetchShareTree("1BadPwdKey", "0000")
     assert excInfo.value.params.get("kind") == "passcode"
 
+    async def needVerify(method: str, url: str, *, headers=None, body=None):
+        return jsonResponse({"errno": 9019, "errmsg": "need verify"})
+
+    clientNeedVerify = BaiduWebClient(request=needVerify)
+    with pytest.raises(TaskError) as excNeedVerify:
+        await clientNeedVerify.fetchShareTree("1NeedPwdKey", "")
+    assert excNeedVerify.value.params.get("kind") == "passcode"
+
     async def expired(method: str, url: str, *, headers=None, body=None):
         return jsonResponse({"errno": 105, "err_msg": "分享已失效"})
 
@@ -105,6 +116,12 @@ async def test_verify_share_maps_passcode_and_expired_errors():
     with pytest.raises(TaskError) as excExpired:
         await clientExpired.fetchShareTree("1ExpiredKey", "")
     assert excExpired.value.params.get("kind") == "expired"
+
+
+def test_header_text_decodes_memoryview_and_bytes():
+    assert toHeaderText(memoryview(b"set-cookie")) == "set-cookie"
+    assert toHeaderText(b"BDCLND=abc%3D") == "BDCLND=abc%3D"
+    assert toHeaderText("plain") == "plain"
 
 
 async def test_passport_qr_login_flow_exchanges_bduss_and_stoken():
