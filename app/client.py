@@ -99,9 +99,13 @@ def buildClient(
     headers: dict | None = None,
     userAgent: str | None = None,
     sourceUserAgent: str = "",
-    timeout: int | None = None,
-    readTimeout: int | None = None,
+    timeout: int | float | None = None,
+    connectTimeout: int | float | None = None,
+    readTimeout: int | float | None = None,
     shouldVerifySsl: bool | None = None,
+    http1Only: bool = False,
+    poolMaxIdlePerHost: int | None = None,
+    poolIdleTimeout: int | float | None = None,
 ) -> Client:
     resolved = toEmulation("") if emulation is ... else emulation
     if shouldVerifySsl is None:
@@ -145,8 +149,16 @@ def buildClient(
 
     if timeout is not None:
         config["timeout"] = timedelta(seconds=timeout)
+    if connectTimeout is not None:
+        config["connect_timeout"] = timedelta(seconds=connectTimeout)
     if readTimeout is not None:
         config["read_timeout"] = timedelta(seconds=readTimeout)
+    if http1Only:
+        config["http1_only"] = True
+    if poolMaxIdlePerHost is not None:
+        config["pool_max_idle_per_host"] = poolMaxIdlePerHost
+    if poolIdleTimeout is not None:
+        config["pool_idle_timeout"] = timedelta(seconds=poolIdleTimeout)
     return Client(**config)
 
 

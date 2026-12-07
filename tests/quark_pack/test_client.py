@@ -7,7 +7,9 @@ from loguru import logger
 
 from app.config.cfg import cfg
 from app.models.task import TaskError
-from quark_pack.client import QUARK_PC_UA, QuarkClient, ShareEntry, mergeCookies, toDriveError
+from quark_pack.client import (
+    QUARK_PC_UA, SCAN_CONCURRENCY, QuarkClient, ShareEntry, mergeCookies, toDriveError,
+)
 from quark_pack.config import quarkConfig
 from tests.quark_pack.conftest import buildQuarkClient, buildQuarkTestClient
 
@@ -418,3 +420,172 @@ async def test_ensure_temp_folder_serializes_concurrent_root_creation(quarkOrigi
         if call["method"] == "POST" and call["path"].endswith("/file") and call["body"]["pdir_fid"] == "0"
     ]
     assert createdRoots == ["_ghd_tmp"]
+
+
+async def test_fetch_download_urls_batches_by_50_and_dedupes(quarkOrigin):
+    fids = [f"f-{i}" for i in range(60)] + ["f-0", "f-1"] + [f"f-{i}" for i in range(60, 120)]
+    client = buildQuarkClient(quarkOrigin, readCookie=lambda: RAW_COOKIE)
+
+    links = await client.fetchDownloadUrls(fids)
+
+    calls = [call["body"]["fids"] for call in quarkOrigin.calls if call["path"].endswith("/file/download")]
+    assert [len(batch) for batch in calls] == [50, 50, 20]
+    assert len(links) == 120
+    assert links["f-119"].url == "https://download.example/f-119"
+
+
+async def test_concurrent_directory_scan_preserves_dfs_order_and_bounds_concurrency(quarkOrigin, monkeypatch):
+    quarkOrigin.shareLists = {
+        "0": [
+            {"fid": "dir-1", "file_name": "目录一", "size": 0, "dir": True, "share_fid_token": "t-d1"},
+            {"fid": "file-mid", "file_name": "mid.txt", "size": 5, "dir": False, "share_fid_token": "t-m"},
+            {"fid": "dir-2", "file_name": "目录二", "size": 0, "dir": True, "share_fid_token": "t-d2"},
+        ],
+        "dir-1": [
+            {"fid": "dir-1-sub", "file_name": "子目录", "size": 0, "dir": True, "share_fid_token": "t-d1s"},
+            {"fid": "file-1b", "file_name": "1b.txt", "size": 6, "dir": False, "share_fid_token": "t-1b"},
+        ],
+        "dir-1-sub": [
+            {"fid": "file-1a", "file_name": "1a.txt", "size": 4, "dir": False, "share_fid_token": "t-1a"},
+        ],
+        "dir-2": [
+            {"fid": "file-2a", "file_name": "2a.txt", "size": 7, "dir": False, "share_fid_token": "t-2a"},
+        ],
+    }
+    client = buildQuarkClient(quarkOrigin, readCookie=lambda: RAW_COOKIE)
+    originalFetchPaged = client.fetchPaged
+    active = 0
+    maxActive = 0
+
+    async def timedFetchPaged(url: str, query: dict) -> list[dict]:
+        nonlocal active, maxActive
+        active += 1
+        maxActive = max(maxActive, active)
+        try:
+            pdir = str(query.get("pdir_fid") or "0")
+            if pdir == "dir-1":
+                await asyncio.sleep(0.06)
+            elif pdir == "dir-2":
+                await asyncio.sleep(0.01)
+            return await originalFetchPaged(url, query)
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(client, "fetchPaged", timedFetchPaged)
+    tree = await client.fetchShareTree("pwd1", "")
+
+    assert maxActive == 2
+    assert [item.relativePath for item in tree.files] == [
+        "目录一/子目录/1a.txt",
+        "目录一/1b.txt",
+        "mid.txt",
+        "目录二/2a.txt",
+    ]
+
+
+async def test_cached_wreq_client_reuses_connection_and_isolates_qr_cookie(quarkOrigin):
+    client = QuarkClient(
+        readCookie=lambda: RAW_COOKIE,
+        driveBase=quarkOrigin.driveBase,
+        panBase=quarkOrigin.panBase,
+        authBase=quarkOrigin.authBase,
+    )
+    try:
+        await client.fetchDriveFiles()
+        cached = client._cachedClient
+        assert cached is not None
+        await client.fetchQrToken()
+        assert client._cachedClient is cached
+        await client.fetchDriveFiles()
+        assert client._cachedClient is cached
+    finally:
+        client.close()
+
+    assert client._cachedClient is None
+    assert "fake-pus-value-DO-NOT-LEAK" in quarkOrigin.calls[0]["cookie"]
+    assert quarkOrigin.calls[1]["cookie"] == ""
+    assert "fake-pus-value-DO-NOT-LEAK" in quarkOrigin.calls[2]["cookie"]
+
+
+async def test_deep_nested_share_and_drive_scan_avoids_deadlock_and_preserves_dfs(quarkOrigin, monkeypatch):
+    def shareItem(fid: str, name: str, isDir: bool) -> dict:
+        return {
+            "fid": fid,
+            "file_name": name,
+            "size": 0 if isDir else 10,
+            "dir": isDir,
+            "share_fid_token": f"tok-{fid}",
+        }
+
+    def driveItem(fid: str, name: str, isDir: bool) -> dict:
+        return {
+            "fid": fid,
+            "file_name": name,
+            "size": 0 if isDir else 10,
+            "dir": isDir,
+        }
+
+    quarkOrigin.shareLists = {
+        "0": [
+            shareItem("s-d1", "L1", True),
+            shareItem("s-root", "root.txt", False),
+            shareItem("s-sib", "sib", True),
+        ],
+        "s-d1": [shareItem("s-d2", "L2", True), shareItem("s-f1", "f1.txt", False)],
+        "s-d2": [shareItem("s-d3", "L3", True)],
+        "s-d3": [shareItem("s-d4", "L4", True)],
+        "s-d4": [shareItem("s-d5", "L5", True)],
+        "s-d5": [shareItem("s-d6", "L6", True)],
+        "s-d6": [shareItem("s-f6", "f6.txt", False)],
+        "s-sib": [shareItem("s-fsib", "sib.txt", False)],
+    }
+    quarkOrigin.drive = {
+        "0": [
+            driveItem("d-d1", "L1", True),
+            driveItem("d-root", "root.txt", False),
+            driveItem("d-sib", "sib", True),
+        ],
+        "d-d1": [driveItem("d-d2", "L2", True), driveItem("d-f1", "f1.txt", False)],
+        "d-d2": [driveItem("d-d3", "L3", True)],
+        "d-d3": [driveItem("d-d4", "L4", True)],
+        "d-d4": [driveItem("d-d5", "L5", True)],
+        "d-d5": [driveItem("d-d6", "L6", True)],
+        "d-d6": [driveItem("d-f6", "f6.txt", False)],
+        "d-sib": [driveItem("d-fsib", "sib.txt", False)],
+    }
+
+    client = buildQuarkClient(quarkOrigin, readCookie=lambda: RAW_COOKIE)
+    originalFetchPaged = client.fetchPaged
+    active = 0
+    maxActive = 0
+
+    async def timedFetchPaged(url: str, query: dict) -> list[dict]:
+        nonlocal active, maxActive
+        active += 1
+        maxActive = max(maxActive, active)
+        try:
+            pdir = str(query.get("pdir_fid") or "0")
+            if pdir in {"s-d1", "s-d6", "d-d1", "d-d6"}:
+                await asyncio.sleep(0.02)
+            return await originalFetchPaged(url, query)
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(client, "fetchPaged", timedFetchPaged)
+
+    expected = [
+        "L1/L2/L3/L4/L5/L6/f6.txt",
+        "L1/f1.txt",
+        "root.txt",
+        "sib/sib.txt",
+    ]
+
+    shareTree = await asyncio.wait_for(client.fetchShareTree("pwd1", ""), timeout=5)
+    assert [entry.relativePath for entry in shareTree.files] == expected
+    assert maxActive <= SCAN_CONCURRENCY
+
+    maxActive = 0
+    rootEntries = await client.fetchDriveFiles("0")
+    driveTree = await asyncio.wait_for(client.fetchDriveTree(rootEntries), timeout=5)
+    assert [relativePath for _entry, relativePath in driveTree] == expected
+    assert maxActive <= SCAN_CONCURRENCY

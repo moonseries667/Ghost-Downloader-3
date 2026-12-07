@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from struct import unpack
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +14,8 @@ from quark_pack.client import QUARK_PC_UA, DriveEntry, QuarkClient
 from quark_pack.config import quarkConfig
 from quark_pack.pack import QuarkParser
 from quark_pack.task import QuarkTask, buildDriveTask
-from tests.helpers import buildRangeHandler, runStep, waitUntil
+from quark_pack.transfer import CHUNK_SIZE
+from tests.helpers import buildFileContent, buildRangeHandler, runStep, waitUntil
 from tests.quark_pack.conftest import buildQuarkClient, buildQuarkTestClient
 
 COOKIE = "__pus=fake-pus-value-DO-NOT-LEAK"
@@ -649,3 +651,175 @@ async def test_compact_selection_for_multi_top_level_share(quarkOrigin, startSer
     taskSingle.client = bindClient(quarkOrigin)
     await runStep(taskSingle.steps[0])
     assert (downloadFolder / "b.mp4").read_bytes() == bodyB
+
+
+async def test_exact_8mib_chunk_queue_and_ghd_resume(quarkOrigin, startServer, downloadFolder):
+    content = buildFileContent(CHUNK_SIZE * 2 + 256 * 1024)
+    ranges: list[str] = []
+    chunk0Done = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        rangeHeader = request.headers.get("Range", "")
+        ranges.append(rangeHeader)
+        if rangeHeader.startswith(f"bytes={CHUNK_SIZE}-"):
+            chunk0Done.set()
+            await gate.wait()
+        return await buildRangeHandler(content)(request)
+
+    served = await startServer(handler)
+    quarkOrigin.downloadRoot = served.removesuffix("/file") + "/bytes"
+    client = bindClient(quarkOrigin)
+    cfg.set(quarkConfig.subworkerCount, 1)
+    task = buildDriveTask(
+        [DriveEntry(fid="fid-big", name="big.bin", size=len(content), isDir=False)],
+        downloadFolder,
+    )
+    task.client = client
+    task.setStatus(TaskStatus.RUNNING)
+
+    running = asyncio.create_task(task.run(lambda _s: None, lambda: asyncio.sleep(0)))
+    await asyncio.wait_for(chunk0Done.wait(), timeout=5)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    gate.set()
+
+    assert ranges[:2] == [f"bytes=0-{CHUNK_SIZE - 1}", f"bytes={CHUNK_SIZE}-{CHUNK_SIZE * 2 - 1}"]
+    recordPath = downloadFolder / "big.bin.ghd"
+    assert recordPath.exists()
+    raw = recordPath.read_bytes()
+    records = [unpack("<QQQ", raw[i:i + 24]) for i in range(0, len(raw), 24)]
+    assert records == [(0, CHUNK_SIZE, len(content) - 1)]
+
+    ranges.clear()
+    await runStep(task.steps[0])
+
+    assert ranges == [
+        f"bytes={CHUNK_SIZE}-{CHUNK_SIZE * 2 - 1}",
+        f"bytes={CHUNK_SIZE * 2}-{len(content) - 1}",
+    ]
+    assert (downloadFolder / "big.bin").read_bytes() == content
+    assert not recordPath.exists()
+
+
+async def test_multi_file_concurrent_prefetch_and_shared_budget(quarkOrigin, startServer, downloadFolder):
+    size = CHUNK_SIZE + 1024
+    bodies = {f"fid-{i}": buildFileContent(size) for i in range(4)}
+    active = 0
+    maxActive = 0
+    activeFids: set[str] = set()
+    maxActiveFids = 0
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        nonlocal active, maxActive, maxActiveFids
+        fid = request.path.rstrip("/").rsplit("/", 1)[-1]
+        active += 1
+        activeFids.add(fid)
+        maxActive = max(maxActive, active)
+        maxActiveFids = max(maxActiveFids, len(activeFids))
+        try:
+            await asyncio.sleep(0.03)
+            return await buildRangeHandler(bodies[fid])(request)
+        finally:
+            active -= 1
+            activeFids.discard(fid)
+
+    served = await startServer(handler)
+    quarkOrigin.downloadRoot = served.removesuffix("/file") + "/bytes"
+    client = bindClient(quarkOrigin)
+    cfg.set(quarkConfig.subworkerCount, 4)
+    cfg.set(quarkConfig.concurrentFiles, 3)
+
+    task = buildDriveTask(
+        [DriveEntry(fid=f"fid-{i}", name=f"f{i}.bin", size=size, isDir=False) for i in range(4)],
+        downloadFolder,
+        name="batch",
+    )
+    task.client = client
+
+    await runStep(task.steps[0])
+
+    downloadCalls = [c for c in quarkOrigin.calls if c["path"].endswith("/file/download")]
+    assert len(downloadCalls) == 1
+    assert downloadCalls[0]["body"]["fids"] == ["fid-0", "fid-1", "fid-2", "fid-3"]
+    assert maxActive <= 4
+    assert maxActiveFids >= 2
+    for i in range(4):
+        assert (downloadFolder / "batch" / f"f{i}.bin").read_bytes() == bodies[f"fid-{i}"]
+
+
+async def test_concurrent_workers_share_single_refresh_on_403(quarkOrigin, startServer, downloadFolder):
+    content = buildFileContent(CHUNK_SIZE + 1024)
+    firstWave = 0
+    bothHit = asyncio.Event()
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        nonlocal firstWave
+        if request.query.get("ver", "1") == "1":
+            firstWave += 1
+            if firstWave == 2:
+                bothHit.set()
+            await asyncio.wait_for(bothHit.wait(), timeout=5)
+            return web.Response(status=403)
+        return await buildRangeHandler(content)(request)
+
+    served = await startServer(handler)
+    urlBase = served.removesuffix("/file") + "/bytes"
+    version = {"n": 0}
+    client = bindClient(quarkOrigin)
+    cfg.set(quarkConfig.subworkerCount, 2)
+
+    originalFetch = client.fetchDownloadUrls
+
+    async def versionedFetch(fids: list[str]):
+        version["n"] += 1
+        links = await originalFetch(fids)
+        return {
+            fid: type(link)(fid=link.fid, url=f"{urlBase}/{fid}?ver={version['n']}")
+            for fid, link in links.items()
+        }
+
+    client.fetchDownloadUrls = versionedFetch  # type: ignore[method-assign]
+    task = buildDriveTask(
+        [DriveEntry(fid="fid-1", name="shared.bin", size=len(content), isDir=False)],
+        downloadFolder,
+    )
+    task.client = client
+
+    await runStep(task.steps[0])
+
+    assert version["n"] == 2
+    assert (downloadFolder / "shared.bin").read_bytes() == content
+
+
+async def test_zero_byte_and_http_200_fallback(quarkOrigin, startServer, downloadFolder):
+    body = b"no-range-payload" * 30
+
+    async def handler(_request: web.Request) -> web.Response:
+        return web.Response(
+            status=200,
+            body=body,
+            headers={"Content-Length": str(len(body))},
+        )
+
+    served = await startServer(handler)
+    quarkOrigin.downloadRoot = served.removesuffix("/file") + "/bytes"
+    client = bindClient(quarkOrigin)
+    cfg.set(quarkConfig.subworkerCount, 2)
+
+    task = buildDriveTask(
+        [
+            DriveEntry(fid="fid-empty", name="empty.txt", size=0, isDir=False),
+            DriveEntry(fid="fid-full", name="full.bin", size=len(body), isDir=False),
+        ],
+        downloadFolder,
+        name="misc",
+    )
+    task.client = client
+
+    await runStep(task.steps[0])
+
+    assert (downloadFolder / "misc" / "empty.txt").read_bytes() == b""
+    assert (downloadFolder / "misc" / "full.bin").read_bytes() == body
+    assert task.status == TaskStatus.COMPLETED

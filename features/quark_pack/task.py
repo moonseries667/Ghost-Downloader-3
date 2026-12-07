@@ -1,23 +1,27 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import ClassVar
+from time import monotonic
+from typing import Any, ClassVar
 
 from loguru import logger
 
-from app.models.task import Task, TaskError, TaskFile, TaskStatus, toTaskError
+from app.models.task import Task, TaskError, TaskFile, TaskStatus, TaskStep, toTaskError
+from app.platform.filesystem import deletePath
 from http_pack.task import HttpTaskStep
 from .client import (
-    NON_RETRYABLE_SAVE_KINDS, QUARK_PC_UA, DriveEntry, QuarkClient, ShareEntry, readConfigCookie,
+    DOWNLOAD_URL_BATCH_SIZE, NON_RETRYABLE_SAVE_KINDS, QUARK_PC_UA,
+    DownloadLink, DriveEntry, QuarkClient, ShareEntry, readConfigCookie,
 )
 from .config import quarkConfig
+from .transfer import LINK_RETRY_LIMIT, LINK_TTL, buildDownloadClient, runStepTransfer
 
 PAN_REFERER = "https://pan.quark.cn/"
 PAN_ORIGIN = "https://pan.quark.cn"
-LINK_RETRY_LIMIT = 2
 
 
 def toPathParts(relativePath: str) -> list[str]:
@@ -100,6 +104,14 @@ def buildDriveTask(
 @dataclass(kw_only=True)
 class QuarkStep(HttpTaskStep):
     _task: QuarkTask = field(repr=False, init=False)
+    _linkVersion: int = field(default=0, init=False, repr=False)
+    _consecutiveLinkFailures: int = field(default=0, init=False, repr=False)
+    _linkLock: asyncio.Lock | None = field(default=None, init=False, repr=False)
+
+    def linkLock(self) -> asyncio.Lock:
+        if self._linkLock is None:
+            self._linkLock = asyncio.Lock()
+        return self._linkLock
 
     @property
     def task(self) -> QuarkTask:
@@ -121,15 +133,12 @@ class QuarkStep(HttpTaskStep):
             return self.file.fid
         return self.file.savedFid
 
-    async def refreshLink(self) -> None:
+    async def refreshLink(self, force: bool = False) -> None:
         fid = self.targetFid()
         if not fid:
             raise TaskError("文件尚未转存，无法获取下载链接")
         client = self.task.client or QuarkClient()
-        links = await client.fetchDownloadUrls([fid])
-        link = links.get(fid)
-        if link is None:
-            raise TaskError("未能获取下载链接")
+        link = await self.task.fetchDownloadLink(client, fid, force=force)
         self.url = link.url
         self.subworkerCount = quarkConfig.subworkerCount.value
         self.userAgent = QUARK_PC_UA
@@ -138,26 +147,23 @@ class QuarkStep(HttpTaskStep):
         if cookie:
             headers["cookie"] = cookie
         self.headers = headers
+        self._linkVersion += 1
 
     async def run(
         self,
         reportSpeed: Callable[[int], None],
         waitForSpeedLimit: Callable[[], Awaitable[None]],
     ) -> None:
+        downloadClient = self.task._downloadClient if hasattr(self, "_task") else None
+        connectionSemaphore = self.task._connectionSemaphore if hasattr(self, "_task") else None
         try:
-            for attempt in range(LINK_RETRY_LIMIT + 1):
-                await self.refreshLink()
-                try:
-                    await super().run(reportSpeed, waitForSpeedLimit)
-                    return
-                except TaskError as error:
-                    status = error.params.get("status")
-                    if status not in {401, 403} or attempt >= LINK_RETRY_LIMIT:
-                        if status in {401, 403}:
-                            raise TaskError(
-                                "下载链接已失效，刷新后仍无法下载（{status}）", status=status,
-                            ) from error
-                        raise
+            await runStepTransfer(
+                self,
+                reportSpeed,
+                waitForSpeedLimit,
+                downloadClient=downloadClient,
+                connectionSemaphore=connectionSemaphore,
+            )
         finally:
             self.headers.pop("cookie", None)
             self.headers.pop("Cookie", None)
@@ -188,6 +194,10 @@ class QuarkTask(Task):
     tempFolderFid: str = ""
     files: list[QuarkFile] = field(default_factory=list)
     client: QuarkClient | None = field(default=None, init=False, repr=False)
+    _downloadClient: Any = field(default=None, init=False, repr=False)
+    _connectionSemaphore: asyncio.Semaphore | None = field(default=None, init=False, repr=False)
+    _downloadLinks: dict[str, tuple[DownloadLink, float]] = field(default_factory=dict, init=False, repr=False)
+    _linkCacheLock: asyncio.Lock | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -198,11 +208,84 @@ class QuarkTask(Task):
                     self.addStep(QuarkStep.fromFile(file, self))
 
     def reset(self) -> TaskStatus:
+        self._downloadLinks.clear()
         if self.sourceKind == "share":
             self.tempFolderFid = ""
             for file in self.files:
                 file.savedFid = ""
         return super().reset()
+
+    def linkCacheLock(self) -> asyncio.Lock:
+        if self._linkCacheLock is None:
+            self._linkCacheLock = asyncio.Lock()
+        return self._linkCacheLock
+
+    def cachedLink(self, fid: str, now: float | None = None) -> DownloadLink | None:
+        entry = self._downloadLinks.get(fid)
+        if entry is None:
+            return None
+        current = monotonic() if now is None else now
+        if current - entry[1] >= LINK_TTL:
+            return None
+        return entry[0]
+
+    def pendingTargetFids(self) -> list[str]:
+        fids: list[str] = []
+        for step in self.pendingSteps():
+            if isinstance(step, QuarkStep) and step.fileSize > 0:
+                fid = step.targetFid()
+                if fid:
+                    fids.append(fid)
+        return fids
+
+    async def prefetchDownloadLinks(self, client: QuarkClient, fids: list[str]) -> None:
+        now = monotonic()
+        missing = [
+            fid for fid in dict.fromkeys(fids)
+            if fid and self.cachedLink(fid, now) is None
+        ][:DOWNLOAD_URL_BATCH_SIZE]
+        if not missing:
+            return
+        async with self.linkCacheLock():
+            now = monotonic()
+            missing = [
+                fid for fid in dict.fromkeys(fids)
+                if fid and self.cachedLink(fid, now) is None
+            ][:DOWNLOAD_URL_BATCH_SIZE]
+            if not missing:
+                return
+            links = await client.fetchDownloadUrls(missing)
+            fetchedAt = monotonic()
+            for fetchedFid, link in links.items():
+                self._downloadLinks[fetchedFid] = (link, fetchedAt)
+
+    async def fetchDownloadLink(
+        self, client: QuarkClient, fid: str, *, force: bool = False,
+    ) -> DownloadLink:
+        if not force:
+            cached = self.cachedLink(fid)
+            if cached is not None:
+                return cached
+        async with self.linkCacheLock():
+            if not force:
+                cached = self.cachedLink(fid)
+                if cached is not None:
+                    return cached
+            now = monotonic()
+            batch = [fid]
+            for candidate in self.pendingTargetFids():
+                if candidate != fid and self.cachedLink(candidate, now) is None:
+                    batch.append(candidate)
+                    if len(batch) >= DOWNLOAD_URL_BATCH_SIZE:
+                        break
+            links = await client.fetchDownloadUrls(batch[:DOWNLOAD_URL_BATCH_SIZE])
+            fetchedAt = monotonic()
+            for fetchedFid, link in links.items():
+                self._downloadLinks[fetchedFid] = (link, fetchedAt)
+            link = links.get(fid)
+            if link is None:
+                raise TaskError("未能获取下载链接")
+            return link
 
     def compactSelection(self, *, preserveName: bool = False) -> bool:
         selected = [file for file in self.files if file.selected]
@@ -235,18 +318,43 @@ class QuarkTask(Task):
         self.updateStatus()
         return True
 
+    async def _runStepQueue(
+        self,
+        queue: deque[TaskStep],
+        reportSpeed: Callable[[int], None],
+        waitForSpeedLimit: Callable[[], Awaitable[None]],
+    ) -> None:
+        while queue:
+            if self.status != TaskStatus.RUNNING:
+                return
+            step = queue.popleft()
+            try:
+                if step.outputPath:
+                    Path(step.outputPath).parent.mkdir(parents=True, exist_ok=True)
+                await step.run(reportSpeed, waitForSpeedLimit)
+                step.setStatus(TaskStatus.COMPLETED)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                step.setError(toTaskError(error))
+                raise
+            finally:
+                step.speed = 0
+
     async def run(
         self,
         reportSpeed: Callable[[int], None],
         waitForSpeedLimit: Callable[[], Awaitable[None]],
     ) -> None:
-        if self.client is None:
+        createdClient = self.client is None
+        if createdClient:
             # 恢复的历史任务没有 pack 注入的 client，本次运行内复用同一实例以合并响应 Set-Cookie
             self.client = QuarkClient()
         client = self.client
         isShare = self.sourceKind == "share"
         if isShare:
             self.activeTempFolderNames.add(self.taskId)
+        downloadClient: Any = None
         try:
             if isShare:
                 try:
@@ -263,9 +371,59 @@ class QuarkTask(Task):
                     if step is not None:
                         step.setError(toTaskError(error))
                     raise
-            await super().run(reportSpeed, waitForSpeedLimit)
+
+            steps = list(self.pendingSteps())
+            if steps:
+                totalConnections = max(1, int(quarkConfig.subworkerCount.value))
+                maxConcurrentFiles = max(1, int(quarkConfig.concurrentFiles.value))
+                downloadClient = buildDownloadClient(totalConnections)
+                self._downloadClient = downloadClient
+                self._connectionSemaphore = asyncio.Semaphore(totalConnections)
+
+                prefetchFids = [
+                    step.targetFid()
+                    for step in steps
+                    if isinstance(step, QuarkStep) and step.fileSize > 0 and step.targetFid()
+                ]
+                if prefetchFids:
+                    try:
+                        await self.prefetchDownloadLinks(client, prefetchFids[:DOWNLOAD_URL_BATCH_SIZE])
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as error:
+                        steps[0].setError(toTaskError(error))
+                        raise
+
+                queue = deque(steps)
+                workerCount = min(maxConcurrentFiles, len(steps), totalConnections)
+                try:
+                    async with asyncio.TaskGroup() as tg:
+                        for _ in range(workerCount):
+                            tg.create_task(self._runStepQueue(queue, reportSpeed, waitForSpeedLimit))
+                except ExceptionGroup as eg:
+                    taskError = next((e for e in eg.exceptions if isinstance(e, TaskError)), None)
+                    cause = taskError if taskError is not None else eg.exceptions[0]
+                    logger.opt(exception=cause).error("{} failed", self.name)
+                    raise cause from eg
+
+            if self.status == TaskStatus.COMPLETED:
+                deletePath(self.partPath)
             await self.cleanTemp(client)
+        except asyncio.CancelledError:
+            for step in self.steps:
+                if self.isStepSelected(step, self.selectedIndexes) and step.status == TaskStatus.RUNNING:
+                    step.setStatus(TaskStatus.PAUSED)
+                else:
+                    step.speed = 0
+            logger.info("{} stopped", self.name)
+            raise
         finally:
+            self._downloadClient = None
+            self._connectionSemaphore = None
+            if downloadClient is not None:
+                downloadClient.close()
+            if createdClient:
+                client.close()
             if isShare:
                 self.activeTempFolderNames.discard(self.taskId)
 

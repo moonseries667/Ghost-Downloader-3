@@ -8,7 +8,8 @@ from uuid import uuid4
 
 from loguru import logger
 
-from app.client import buildClient
+from app.client import buildClient, toEmulation
+from app.config.cfg import cfg, proxy
 from app.models.task import TaskError
 
 DRIVE_BASE = "https://drive-pc.quark.cn/1/clouddrive"
@@ -22,8 +23,10 @@ MAX_PAGES = 100
 SAVE_BATCH_SIZE = 50
 TASK_STATUS_DONE = 2
 TASK_STATUS_FAILED = 3
-SAVE_POLL_LIMIT = 30
-TASK_POLL_INTERVAL = 0.5
+SAVE_POLL_LIMIT = 40
+SAVE_POLL_INTERVALS = (0.15, 0.3, 0.5)
+DOWNLOAD_URL_BATCH_SIZE = 50
+SCAN_CONCURRENCY = 4
 
 # 网页扫码。client_id / v / 2000000 / 50004001 / 50004002 来自公开实现与 2026-10 抓包记录。
 # 50004003 没有公开抓包，只为"已扫码未确认"预留。
@@ -466,6 +469,37 @@ class QuarkClient:
         self._cookie = ""
         self._baseCookie = ""
         self._tempFolderLock = asyncio.Lock()
+        self._cachedClient = None
+        self._cachedClientKey: tuple[str, bool, bool] | None = None
+
+    def close(self) -> None:
+        if self._cachedClient is not None:
+            try:
+                self._cachedClient.close()
+            except Exception:
+                pass
+            self._cachedClient = None
+            self._cachedClientKey = None
+
+    def _clientForRequest(self, headers: dict[str, str]) -> tuple[object, bool]:
+        if self._clientFactory is not buildClient:
+            return self._clientFactory(headers=headers, userAgent=QUARK_PC_UA), True
+        key = (proxy(), bool(cfg.shouldVerifySsl.value), bool(cfg.shouldUseSystemDns.value))
+        if self._cachedClient is not None and self._cachedClientKey != key:
+            self.close()
+        if self._cachedClient is None:
+            from .transfer import buildQuarkHttpClient
+
+            self._cachedClient = buildQuarkHttpClient(
+                emulation=toEmulation("auto", QUARK_PC_UA),
+                userAgent=QUARK_PC_UA,
+                connectTimeout=10,
+                readTimeout=20,
+                poolMaxIdlePerHost=8,
+                poolIdleTimeout=60,
+            )
+            self._cachedClientKey = key
+        return self._cachedClient, False
 
     def driveQuery(self, extra: dict | None = None) -> dict:
         return {"pr": "ucpro", "fr": "pc", "uc_param_str": "", **(extra or {})}
@@ -523,28 +557,63 @@ class QuarkClient:
         )
 
     async def collectShareFiles(
-        self, pwdId: str, stoken: str, pdirFid: str, parentPath: str, files: list[ShareEntry],
+        self,
+        pwdId: str,
+        stoken: str,
+        pdirFid: str,
+        parentPath: str,
+        files: list[ShareEntry],
+        semaphore: asyncio.Semaphore | None = None,
     ) -> None:
-        items = await self.fetchPaged(
-            f"{self.driveBase}/share/sharepage/detail",
-            self.driveQuery({
-                "pwd_id": pwdId,
-                "stoken": stoken,
-                "pdir_fid": pdirFid,
-                "_fetch_share": 1,
-                "_fetch_total": 1,
-                "force": 0,
-            }),
-        )
-        for item in items:
-            name = str(item.get("file_name") or "")
-            relativePath = f"{parentPath}/{name}" if parentPath else name
-            if isDirectory(item):
-                fid = str(item.get("fid") or "")
-                if fid:
-                    await self.collectShareFiles(pwdId, stoken, fid, relativePath, files)
-                continue
-            files.append(toShareEntry(item, relativePath, pdirFid))
+        gate = semaphore or asyncio.Semaphore(SCAN_CONCURRENCY)
+        collected = await self._collectShareTree(pwdId, stoken, pdirFid, parentPath, gate)
+        files.extend(collected)
+
+    async def _collectShareTree(
+        self,
+        pwdId: str,
+        stoken: str,
+        pdirFid: str,
+        parentPath: str,
+        semaphore: asyncio.Semaphore,
+    ) -> list[ShareEntry]:
+        async with semaphore:
+            items = await self.fetchPaged(
+                f"{self.driveBase}/share/sharepage/detail",
+                self.driveQuery({
+                    "pwd_id": pwdId,
+                    "stoken": stoken,
+                    "pdir_fid": pdirFid,
+                    "_fetch_share": 1,
+                    "_fetch_total": 1,
+                    "force": 0,
+                }),
+            )
+        slots: list[ShareEntry | asyncio.Task[list[ShareEntry]]] = []
+        try:
+            async with asyncio.TaskGroup() as tg:
+                for item in items:
+                    name = str(item.get("file_name") or "")
+                    relativePath = f"{parentPath}/{name}" if parentPath else name
+                    if isDirectory(item):
+                        fid = str(item.get("fid") or "")
+                        if fid:
+                            slots.append(
+                                tg.create_task(
+                                    self._collectShareTree(pwdId, stoken, fid, relativePath, semaphore)
+                                )
+                            )
+                        continue
+                    slots.append(toShareEntry(item, relativePath, pdirFid))
+        except ExceptionGroup as eg:
+            raise eg.exceptions[0] from eg
+        result: list[ShareEntry] = []
+        for slot in slots:
+            if isinstance(slot, asyncio.Task):
+                result.extend(slot.result())
+            else:
+                result.append(slot)
+        return result
 
     async def fetchDriveFiles(self, pdirFid: str = "0") -> list[DriveEntry]:
         items = await self.fetchPaged(
@@ -569,19 +638,57 @@ class QuarkClient:
         parentPath: str,
         seen: set[str],
         tree: list[tuple[DriveEntry, str]],
+        semaphore: asyncio.Semaphore | None = None,
     ) -> None:
-        for entry in entries:
-            if entry.fid:
-                if entry.fid in seen:
-                    continue
-                seen.add(entry.fid)
-            relativePath = f"{parentPath}/{entry.name}" if parentPath else entry.name
-            if entry.isDir:
-                if entry.fid:
-                    children = await self.fetchDriveFiles(entry.fid)
-                    await self.collectDriveEntries(children, relativePath, seen, tree)
-                continue
-            tree.append((entry, relativePath))
+        gate = semaphore or asyncio.Semaphore(SCAN_CONCURRENCY)
+        collected = await self._collectDriveTree(entries, parentPath, seen, gate)
+        tree.extend(collected)
+
+    async def _collectDriveTree(
+        self,
+        entries: list[DriveEntry],
+        parentPath: str,
+        seen: set[str],
+        semaphore: asyncio.Semaphore,
+    ) -> list[tuple[DriveEntry, str]]:
+        slots: list[tuple[DriveEntry, str] | asyncio.Task[list[tuple[DriveEntry, str]]]] = []
+        try:
+            async with asyncio.TaskGroup() as tg:
+                for entry in entries:
+                    if entry.fid:
+                        if entry.fid in seen:
+                            continue
+                        seen.add(entry.fid)
+                    relativePath = f"{parentPath}/{entry.name}" if parentPath else entry.name
+                    if entry.isDir:
+                        if entry.fid:
+                            slots.append(
+                                tg.create_task(
+                                    self._scanDriveFolder(entry.fid, relativePath, seen, semaphore)
+                                )
+                            )
+                        continue
+                    slots.append((entry, relativePath))
+        except ExceptionGroup as eg:
+            raise eg.exceptions[0] from eg
+        result: list[tuple[DriveEntry, str]] = []
+        for slot in slots:
+            if isinstance(slot, asyncio.Task):
+                result.extend(slot.result())
+            else:
+                result.append(slot)
+        return result
+
+    async def _scanDriveFolder(
+        self,
+        fid: str,
+        relativePath: str,
+        seen: set[str],
+        semaphore: asyncio.Semaphore,
+    ) -> list[tuple[DriveEntry, str]]:
+        async with semaphore:
+            children = await self.fetchDriveFiles(fid)
+        return await self._collectDriveTree(children, relativePath, seen, semaphore)
 
     async def ensureTempFolder(self, taskId: str) -> str:
         async with self._tempFolderLock:
@@ -696,30 +803,34 @@ class QuarkClient:
                 if known is not None:
                     raise known
                 raise TaskError("转存失败：{detail}", detail=sanitize(reason or "任务失败"))
-            await asyncio.sleep(TASK_POLL_INTERVAL)
+            delay = SAVE_POLL_INTERVALS[min(index, len(SAVE_POLL_INTERVALS) - 1)]
+            await asyncio.sleep(delay)
         raise TaskError("转存超时，请稍后重试")
 
     async def fetchDownloadUrls(self, fids: list[str]) -> dict[str, DownloadLink]:
-        if not fids:
+        uniqueFids = list(dict.fromkeys(str(fid) for fid in fids if str(fid)))
+        if not uniqueFids:
             return {}
-        payload = await self.requestJson(
-            "POST", f"{self.driveBase}/file/download",
-            query=self.driveQuery(),
-            body={"fids": [str(fid) for fid in fids]},
-        )
-        rows = payload.get("data")
-        if isinstance(rows, dict):
-            rows = rows.get("list") or []
-        if not isinstance(rows, list):
-            rows = []
         links: dict[str, DownloadLink] = {}
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            fid = str(row.get("fid") or "")
-            url = str(row.get("download_url") or "")
-            if fid and url:
-                links[fid] = DownloadLink(fid=fid, url=url)
+        for offset in range(0, len(uniqueFids), DOWNLOAD_URL_BATCH_SIZE):
+            batch = uniqueFids[offset:offset + DOWNLOAD_URL_BATCH_SIZE]
+            payload = await self.requestJson(
+                "POST", f"{self.driveBase}/file/download",
+                query=self.driveQuery(),
+                body={"fids": batch},
+            )
+            rows = payload.get("data")
+            if isinstance(rows, dict):
+                rows = rows.get("list") or []
+            if not isinstance(rows, list):
+                rows = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                fid = str(row.get("fid") or "")
+                url = str(row.get("download_url") or "")
+                if fid and url:
+                    links[fid] = DownloadLink(fid=fid, url=url)
         return links
 
     async def deleteRemote(self, fids: list[str]) -> None:
@@ -841,14 +952,16 @@ class QuarkClient:
             headers["cookie"] = cookie
         logger.debug("夸克请求 {} {} cookie={}", method, urlsplit(url).path, toMaskedCookie(cookie) or "无")
         client = None
+        shouldClose = True
         response = None
         try:
-            client = self._clientFactory(headers=headers, userAgent=QUARK_PC_UA)
+            client, shouldClose = self._clientForRequest(headers)
             queryText = {str(key): str(value) for key, value in (query or {}).items()}
+            extra = {} if shouldClose else {"headers": headers}
             if method == "GET":
-                response = await client.get(url, query=queryText)
+                response = await client.get(url, query=queryText, **extra)
             else:
-                response = await client.post(url, query=queryText, json=body if body is not None else {})
+                response = await client.post(url, query=queryText, json=body if body is not None else {}, **extra)
             status = response.status.as_int()
             try:
                 payload = await response.json()
@@ -884,5 +997,5 @@ class QuarkClient:
                 close = response.close()
                 if asyncio.iscoroutine(close):
                     await close
-            if client is not None:
+            if client is not None and shouldClose:
                 client.close()
