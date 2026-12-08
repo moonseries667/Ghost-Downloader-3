@@ -281,6 +281,7 @@ class TaskPage(QWidget):
     def _bind(self) -> None:
         self._taskService.taskAdded.connect(self._onTaskAdded, owner=self)
         self._taskService.taskRemoved.connect(self._onTaskRemoved, owner=self)
+        self._taskService.taskWaiting.connect(self._onTaskStopped, owner=self)
         self._taskService.taskStarted.connect(self._onTaskStarted, owner=self)
         self._taskService.taskPaused.connect(self._onTaskStopped, owner=self)
         self._taskService.taskCompleted.connect(self._onTaskStopped, owner=self)
@@ -748,6 +749,8 @@ class TaskPage(QWidget):
             card.refresh()
         if not self._cardRefreshTimer.isActive():
             self._cardRefreshTimer.start()
+        if self._filterMode != FilterMode.ALL:
+            self._refreshListTimer.start()
         self._onQueueChanged()
 
     def _onTaskStopped(self, task: Task) -> None:
@@ -757,6 +760,8 @@ class TaskPage(QWidget):
             card.refresh()
         if not self._tickingIds:
             self._cardRefreshTimer.stop()
+        if self._filterMode != FilterMode.ALL:
+            self._refreshListTimer.start()
         self._onQueueChanged()
 
     def _onTickingStarted(self, task: Task) -> None:

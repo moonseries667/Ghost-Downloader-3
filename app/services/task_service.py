@@ -224,9 +224,20 @@ class TaskQueue:
         self._waiting: list[str] = []
         self._running: dict[str, str] = {}
 
-    def wait(self, taskId: str) -> None:
+    def wait(self, taskId: str, *, isFront: bool = False) -> None:
+        if isFront:
+            if taskId in self._waiting:
+                self._waiting.remove(taskId)
+            self._waiting.insert(0, taskId)
+            return
         if taskId not in self._waiting:
             self._waiting.append(taskId)
+
+    def popNextMatching(self, predicate: Callable[[str], bool]) -> str | None:
+        for idx, taskId in enumerate(self._waiting):
+            if predicate(taskId):
+                return self._waiting.pop(idx)
+        return None
 
     def cancel(self, taskId: str) -> None:
         if taskId in self._waiting:
@@ -273,6 +284,7 @@ class TaskQueue:
 class TaskService:
     taskAdded = Signal(object)
     taskRemoved = Signal(str)
+    taskWaiting = Signal(object)
     taskStarted = Signal(object)
     taskPaused = Signal(object)
     taskCompleted = Signal(object)
@@ -307,6 +319,7 @@ class TaskService:
         self._store = TaskStore(deleteRecoverably)
         self._queue = TaskQueue()
         self._seeding: dict[str, str] = {}
+        self._cancelling: dict[str, str] = {}
         self._checksums: dict[str, ChecksumWork] = {}
         self._fileWatcher = fileWatcher
         self._watchedPaths: dict[str, str] = {}
@@ -314,7 +327,7 @@ class TaskService:
         self._hasNotifiedDeleteDenied = False
         self._flushWorkId: str | None = None
 
-        cfg.maxTaskNum.valueChanged.connect(self._rebalance)
+        cfg.maxTaskNum.valueChanged.connect(self.rebalance)
         cfg.shouldRemoveMissingTasks.valueChanged.connect(self._onShouldRemoveMissingTasksChanged)
 
     @property
@@ -377,9 +390,31 @@ class TaskService:
         return self._store.probeConflict(task, folder)
 
     def start(self, task: Task) -> None:
-        if self._queue.isRunning(task.taskId) or self._queue.isWaiting(task.taskId):
+        self._schedule(task, isFront=True)
+
+    def startNow(self, task: Task) -> None:
+        if self._queue.isRunning(task.taskId):
             return
-        self._schedule(task)
+        victim = self._findVictim(task)
+        if victim is None:
+            self._schedule(task, isFront=True)
+            return
+
+        task.setStatus(TaskStatus.WAITING)
+        self._queue.wait(task.taskId, isFront=True)
+        self._flushSoon()
+        self.taskWaiting.emit(task)
+        self.queueChanged.emit()
+
+        # victim 的异步协程尚未完全退出，等 cancel 结束后再 _pump，防止并发超限
+        self._cancelWork(victim, finished=self._pump)
+        victim.setStatus(TaskStatus.WAITING)
+        self._queue.wait(victim.taskId, isFront=True)
+        if self._queue.isWaiting(task.taskId):
+            self._queue.wait(task.taskId, isFront=True)
+        self._flushSoon()
+        self.taskWaiting.emit(victim)
+        self.queueChanged.emit()
 
     def startSeeding(self, task: Task) -> None:
         task.shouldSeed = True
@@ -539,8 +574,9 @@ class TaskService:
             self.removeMissing()
 
     def stop(self) -> None:
-        cfg.maxTaskNum.valueChanged.disconnect(self._rebalance)
+        cfg.maxTaskNum.valueChanged.disconnect(self.rebalance)
         cfg.shouldRemoveMissingTasks.valueChanged.disconnect(self._onShouldRemoveMissingTasksChanged)
+        self._cancelling.clear()
         for task in self._store.tasks.values():
             if task.status in {TaskStatus.RUNNING, TaskStatus.WAITING}:
                 task.setStatus(TaskStatus.PAUSED)
@@ -572,9 +608,16 @@ class TaskService:
         self._flushWorkId = None
         logger.error("Flush failed: {}", error)
 
-    def _schedule(self, task: Task) -> None:
-        self._queue.wait(task.taskId)
+    def _schedule(self, task: Task, *, isFront: bool = False) -> None:
+        if self._queue.isRunning(task.taskId):
+            return
+        task.setStatus(TaskStatus.WAITING)
+        self._queue.wait(task.taskId, isFront=isFront)
         self._pump()
+        if self._queue.isWaiting(task.taskId):
+            self._flushSoon()
+            self.taskWaiting.emit(task)
+            self.queueChanged.emit()
 
     def _dispatch(self, task: Task) -> None:
 
@@ -630,28 +673,119 @@ class TaskService:
         self.checksumStopped.emit(task, TaskError("无法读取文件：{detail}", detail=str(error)))
 
     def _cancelWork(self, task: Task, finished: Callable = None) -> None:
-        workId = self._queue.workIdOf(task.taskId) or self._seeding.pop(task.taskId, None)
+        runningWorkId = self._queue.workIdOf(task.taskId)
+        workId = runningWorkId or self._seeding.pop(task.taskId, None)
         self._queue.cancel(task.taskId)
         if task.isSeeding:
             task.isSeeding = False
             self.seedingStopped.emit(task)
-        if workId is not None:
+        if workId is None:
+            if finished is not None:
+                finished()
+            return
+        if runningWorkId is None:
             self._coroutineRunner.cancel(workId, finished=finished)
-        elif finished is not None:
-            finished()
+            return
 
-    def _rebalance(self, *_args) -> None:
-        for taskId in self._queue.runningIds()[cfg.maxTaskNum.value:]:
+        self._cancelling[task.taskId] = task.concurrencyGroup
+
+        def onCancelled() -> None:
+            self._cancelling.pop(task.taskId, None)
+            if finished is not None:
+                finished()
+            self._pump()
+
+        self._coroutineRunner.cancel(workId, finished=onCancelled)
+
+    def _groupRunningCount(self, group: str) -> int:
+        count = 0
+        for taskId in self._queue.runningIds():
+            runningTask = self._store.taskById(taskId)
+            if runningTask is not None and runningTask.concurrencyGroup == group:
+                count += 1
+        return count
+
+    def _groupCancellingCount(self, group: str) -> int:
+        return sum(1 for cancellingGroup in self._cancelling.values() if cancellingGroup == group)
+
+    def _canDispatch(self, task: Task) -> bool:
+        if task.taskId in self._cancelling:
+            return False
+        group = task.concurrencyGroup
+        limit = task.concurrencyLimit
+        if not group or limit <= 0:
+            return True
+        return self._groupRunningCount(group) + self._groupCancellingCount(group) < limit
+
+    def _canDispatchId(self, taskId: str) -> bool:
+        if taskId in self._cancelling:
+            return False
+        task = self._store.taskById(taskId)
+        return task is None or self._canDispatch(task)
+
+    def _lastPausableRunning(self, group: str | None = None) -> Task | None:
+        for taskId in reversed(self._queue.runningIds()):
+            runningTask = self._store.taskById(taskId)
+            if runningTask is None or not runningTask.canPause:
+                continue
+            if group is None or runningTask.concurrencyGroup == group:
+                return runningTask
+        return None
+
+    def _findVictim(self, task: Task) -> Task | None:
+        group = task.concurrencyGroup
+        limit = task.concurrencyLimit
+        if group and limit > 0 and self._groupRunningCount(group) >= limit:
+            return self._lastPausableRunning(group)
+        if self._queue.runningCount() >= cfg.maxTaskNum.value:
+            return self._lastPausableRunning()
+        return None
+
+    def _requeueRunning(self, task: Task) -> None:
+        self._cancelWork(task)
+        task.setStatus(TaskStatus.WAITING)
+        self._queue.wait(task.taskId, isFront=True)
+        self.taskWaiting.emit(task)
+
+    def rebalance(self, *_args) -> None:
+        requeued = False
+        excess = self._queue.runningCount() - cfg.maxTaskNum.value
+        if excess > 0:
+            for taskId in reversed(self._queue.runningIds()):
+                if excess <= 0:
+                    break
+                task = self._store.taskById(taskId)
+                if task is not None and task.canPause:
+                    self._requeueRunning(task)
+                    excess -= 1
+                    requeued = True
+
+        grouped: dict[str, list[Task]] = {}
+        for taskId in self._queue.runningIds():
             task = self._store.taskById(taskId)
-            if task is not None and task.canPause:
-                self._cancelWork(task)
-                task.setStatus(TaskStatus.WAITING)
-                self._queue.wait(taskId)
+            if task is not None and task.concurrencyGroup and task.concurrencyLimit > 0:
+                grouped.setdefault(task.concurrencyGroup, []).append(task)
+        for tasks in grouped.values():
+            limit = min(t.concurrencyLimit for t in tasks)
+            groupExcess = len(tasks) - limit
+            if groupExcess <= 0:
+                continue
+            for task in reversed(tasks):
+                if groupExcess <= 0:
+                    break
+                if task.canPause:
+                    self._requeueRunning(task)
+                    groupExcess -= 1
+                    requeued = True
+
+        if requeued:
+            self._flushSoon()
+            self.queueChanged.emit()
         self._pump()
 
     def _pump(self) -> None:
-        while self._queue.runningCount() < cfg.maxTaskNum.value:
-            taskId = self._queue.nextWaiting()
+        while self._queue.runningCount() + len(self._cancelling) < cfg.maxTaskNum.value:
+            taskId = self._queue.popNextMatching(self._canDispatchId)
             if taskId is None:
                 break
             task = self._store.taskById(taskId)

@@ -12,7 +12,7 @@ from app.config.paths import APP_DATA_DIR
 from app.models.task import TaskError
 from telegram_pack import runtime as runtimeModule
 from telegram_pack.account import TelegramAccount
-from telegram_pack.config import telegramConfig
+from telegram_pack.config import telegramConfig, toEffectiveDownloadParams
 from telegram_pack.runtime import (
     DOWNLOAD_TEMPLATE,
     TDL_REPO,
@@ -147,7 +147,19 @@ def test_config_defaults(config):
     assert telegramConfig.namespace.value == "default"
     assert telegramConfig.threads.value == 4
     assert telegramConfig.poolSize.value == 8
+    assert telegramConfig.maxConcurrentTasks.value == 3
+    assert telegramConfig.groupConcurrency.value == 2
+    assert telegramConfig.downloadFolder.value == ""
     assert telegramConfig.useTakeout.value is False
+
+
+def test_effective_download_params_converges_on_multi_workers():
+    assert toEffectiveDownloadParams(4, 8, 1) == (4, 8)
+    assert toEffectiveDownloadParams(4, 0, 1) == (4, 0)
+    assert toEffectiveDownloadParams(4, 8, 2) == (4, 8)
+    assert toEffectiveDownloadParams(8, 0, 3) == (2, 5)
+    assert toEffectiveDownloadParams(6, 12, 4) == (2, 4)
+    assert toEffectiveDownloadParams(1, 2, 4) == (1, 2)
 
 
 def test_runner_storage_dir_defaults_to_app_data_tdl_data(config):
@@ -394,6 +406,36 @@ async def test_export_messages_keeps_explicit_output_path(tmp_path):
 
     assert target.exists()
     assert valueAfter(exec.calls[0], "-o") == str(target)
+
+
+async def test_export_messages_supports_min_max_range_and_empty_results(tmp_path):
+    payload = {"id": "42", "messages": [{"id": 15}]}
+    exec = FakeExec(buildResponder(exportPayload=payload))
+    runner = buildRunner(tmp_path, exec)
+
+    assert await runner.exportMessages("42", minMsgId=10) == payload
+    assert await runner.exportMessages("42", minMsgId=10, maxMsgId=50) == payload
+    assert await runner.exportMessages("42", minMsgId=50, maxMsgId=10) == {"id": "42", "messages": []}
+
+    assert valueAfter(exec.calls[0], "-i") == "10,2147483647"
+    assert valueAfter(exec.calls[1], "-i") == "10,50"
+    assert len(exec.calls) == 2
+
+    def respondEmpty(argv):
+        target = Path(argv[argv.index("-o") + 1])
+        target.write_text("", encoding="utf-8")
+        return FakeProcess(lines=[])
+
+    exec.respond = respondEmpty
+    assert await runner.exportMessages("42", minMsgId=1, maxMsgId=5) == {"id": "42", "messages": []}
+
+    def respondNullMessages(argv):
+        target = Path(argv[argv.index("-o") + 1])
+        target.write_text('{"id": "42", "messages": null}', encoding="utf-8")
+        return FakeProcess(lines=[])
+
+    exec.respond = respondNullMessages
+    assert await runner.exportMessages("42", minMsgId=1, maxMsgId=5) == {"id": "42", "messages": []}
 
 
 async def test_download_builds_export_args_and_reports_progress(tmp_path):
@@ -763,6 +805,7 @@ async def test_hidden_subprocess_compatibility_and_console_login(tmp_path, monke
         return FakePopen()
 
     monkeypatch.setattr(runtimeModule.sys, "platform", "win32")
+    monkeypatch.setattr(sp, "CREATE_NEW_CONSOLE", 0x00000010, raising=False)
     monkeypatch.setattr(sp, "Popen", fakePopen)
     await runner.loginInteractive("qr")
 
@@ -898,3 +941,142 @@ async def test_login_qr_session_supports_2fa_and_maps_errors(tmp_path):
         )
     assert "2FA" in str(errorInfo.value)
     assert badPty.closed is True
+
+
+async def test_download_worker_pool_isolates_storage_limits_concurrency_and_logout_cleans(tmp_path):
+    nsDir = tmp_path / "data" / "test"
+    nsDir.mkdir(parents=True)
+    (nsDir / "session.db").write_bytes(b"bolt-data")
+    (nsDir / "session.db.lock").write_bytes(b"lock-data")
+
+    processes: list[FakeProcess] = []
+    startedCount = 0
+    twoStarted = asyncio.Event()
+
+    def respond(argv):
+        if "ls" in argv:
+            return FakeProcess(lines=[json.dumps(DEFAULT_CHATS)])
+        nonlocal startedCount
+        proc = FakeProcess(lines=["10.0% 1.0 MB/s"], isHanging=True)
+        processes.append(proc)
+        startedCount += 1
+        if startedCount == 2:
+            twoStarted.set()
+        return proc
+
+    exec = FakeExec(respond)
+    limit = {"value": 2}
+    runner = TdlRunner(
+        runtime=FakeTdlRuntime(str(tmp_path / "tdl")),
+        subprocessExec=exec,
+        readGlobalProxy=lambda: None,
+        storageDir=tmp_path / "data",
+        namespace="test",
+        proxyOverride="",
+        readMaxConcurrent=lambda: limit["value"],
+    )
+
+    t1 = asyncio.create_task(runner.download(TdlDownloadSpec(
+        outputFolder=tmp_path / "out1", exportFile=tmp_path / "e1.json", threads=8, poolSize=16, limit=2,
+    )))
+    t2 = asyncio.create_task(runner.download(TdlDownloadSpec(
+        outputFolder=tmp_path / "out2", exportFile=tmp_path / "e2.json", threads=8, poolSize=16, limit=2,
+    )))
+    t3 = asyncio.create_task(runner.download(TdlDownloadSpec(
+        outputFolder=tmp_path / "out3", exportFile=tmp_path / "e3.json", threads=8, poolSize=16, limit=2,
+    )))
+
+    await asyncio.wait_for(twoStarted.wait(), timeout=2.0)
+    await asyncio.sleep(0.02)
+    assert exec.peakInFlight == 2
+    assert exec.inFlight == 2
+    assert runner.isBusy is True
+
+    # 下载并发期间主锁未占用，listChats 仍可正常执行
+    chats = await asyncio.wait_for(runner.listChats(), timeout=1.0)
+    assert [c.chatId for c in chats] == ["111", "222"]
+
+    dlCalls = [c for c in exec.calls if "dl" in c]
+    storages = {valueAfter(c, "--storage") for c in dlCalls}
+    assert storages == {
+        f"type=bolt,path={tmp_path / 'data' / 'workers' / 'slot-0'}",
+        f"type=bolt,path={tmp_path / 'data' / 'workers' / 'slot-1'}",
+    }
+    assert valueAfter(dlCalls[1], "-l") == "2"
+    assert valueAfter(dlCalls[1], "-t") == "4"
+    assert valueAfter(dlCalls[1], "--pool") == "8"
+
+    for slot in (0, 1):
+        workerNs = tmp_path / "data" / "workers" / f"slot-{slot}" / "test"
+        assert (workerNs / "session.db").read_bytes() == b"bolt-data"
+        assert not (workerNs / "session.db.lock").exists()
+
+    processes[0].finish(0)
+    await asyncio.wait_for(t1, timeout=1.0)
+    await asyncio.sleep(0.02)
+    assert len(processes) == 3
+
+    processes[1].finish(0)
+    processes[2].finish(0)
+    await asyncio.wait_for(asyncio.gather(t2, t3), timeout=1.0)
+    assert runner.isBusy is False
+
+    assert await runner.logout() is True
+    assert not (tmp_path / "data" / "workers").exists()
+
+
+async def test_acquire_slot_enforces_limit_across_shrink_and_wakeups(tmp_path):
+    processes: list[FakeProcess] = []
+    startedCount = 0
+    threeStarted = asyncio.Event()
+
+    def respond(_argv):
+        nonlocal startedCount
+        proc = FakeProcess(lines=["10.0% 1.0 MB/s"], isHanging=True)
+        processes.append(proc)
+        startedCount += 1
+        if startedCount == 3:
+            threeStarted.set()
+        return proc
+
+    exec = FakeExec(respond)
+    limit = {"value": 3}
+    runner = TdlRunner(
+        runtime=FakeTdlRuntime(str(tmp_path / "tdl")),
+        subprocessExec=exec,
+        readGlobalProxy=lambda: None,
+        storageDir=tmp_path / "data",
+        namespace="test",
+        proxyOverride="",
+        readMaxConcurrent=lambda: limit["value"],
+    )
+
+    tasks = [
+        asyncio.create_task(runner.download(TdlDownloadSpec(
+            outputFolder=tmp_path / f"out{i}", exportFile=tmp_path / f"e{i}.json",
+        )))
+        for i in range(4)
+    ]
+    await asyncio.wait_for(threeStarted.wait(), timeout=2.0)
+    await asyncio.sleep(0.02)
+    assert exec.inFlight == 3
+
+    # 缩容上限为 2 后释放 slot-0（此时 slot-1、slot-2 仍占用，len==2 >= 2），第 4 个任务不得提前抢占 slot-0
+    limit["value"] = 2
+    processes[0].finish(0)
+    await asyncio.wait_for(tasks[0], timeout=1.0)
+    await asyncio.sleep(0.02)
+    assert exec.inFlight == 2
+    assert len(processes) == 3
+
+    # 再释放 slot-1（仅剩 slot-2，len==1 < 2），第 4 个任务才可拿到空闲槽位
+    processes[1].finish(0)
+    await asyncio.wait_for(tasks[1], timeout=1.0)
+    await asyncio.sleep(0.02)
+    assert exec.inFlight == 2
+    assert len(processes) == 4
+
+    processes[2].finish(0)
+    processes[3].finish(0)
+    await asyncio.wait_for(asyncio.gather(tasks[2], tasks[3]), timeout=1.0)
+    assert runner.isBusy is False

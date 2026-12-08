@@ -80,6 +80,7 @@ class FeatureService:
         pack.parse = self._parse
         pack.addTask = self._taskService.add
         pack.submit = self._coroutineRunner.submit
+        pack.bindTaskService(self._taskService)
 
         for PageClass in pack.pages():
             self._pagePackMap[PageClass] = pack

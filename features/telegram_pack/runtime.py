@@ -4,6 +4,7 @@ import asyncio
 import codecs
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,7 +26,7 @@ from app.platform.arch import MACHINE_ARCH
 from app.platform.filesystem import deletePath, findExecutable
 from app.sources import Repo, fetchLatestRelease, fetchReleaseAsset
 
-from .config import telegramConfig
+from .config import telegramConfig, toEffectiveDownloadParams
 from .conpty import TerminalScreen, createConPtyProcess, extractQrMatrix
 from .parse import parseTelegramUrl
 
@@ -58,6 +59,7 @@ class TdlDownloadSpec:
     poolSize: int = 8
     useTakeout: bool = False
     template: str = DOWNLOAD_TEMPLATE
+    limit: int = 2
 
 
 @dataclass(frozen=True)
@@ -262,7 +264,19 @@ class ConsoleProcess:
 
 def createConsoleProcess(args: list[str]) -> ConsoleProcess:
     # 宿主在 Windows 上会替换 asyncio.create_subprocess_exec 为隐藏窗口版本，交互登录需直接拉起可见控制台
-    return ConsoleProcess(subprocess.Popen(args, creationflags=subprocess.CREATE_NEW_CONSOLE))
+    flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+    kwargs = {"creationflags": flags} if flags else {}
+    return ConsoleProcess(subprocess.Popen(args, **kwargs))
+
+
+def copyStorageNamespace(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        deletePath(target)
+    if source.is_dir():
+        shutil.copytree(source, target, ignore=shutil.ignore_patterns("*.lock"))
+    elif source.is_file() and not source.name.endswith(".lock"):
+        shutil.copy2(source, target)
 
 
 class TdlRuntime(BinaryRuntime):
@@ -340,6 +354,7 @@ class TdlRunner:
         namespace: str | None = None,
         proxyOverride: str | None = None,
         ptyFactory: Callable[[list[str]], object] | None = None,
+        readMaxConcurrent: Callable[[], int] | None = None,
     ) -> None:
         self.runtime = runtime if runtime is not None else tdlRuntime
         self._subprocessExec = subprocessExec
@@ -350,21 +365,27 @@ class TdlRunner:
         self.readProxyOverride = (
             (lambda: proxyOverride) if proxyOverride is not None else (lambda: telegramConfig.proxyOverride.value)
         )
+        self.readMaxConcurrent = (
+            readMaxConcurrent if readMaxConcurrent is not None else (lambda: telegramConfig.maxConcurrentTasks.value)
+        )
         self._lock = asyncio.Lock()
+        self._slotCondition = asyncio.Condition()
+        self._activeSlots: set[int] = set()
 
     @property
     def isBusy(self) -> bool:
-        return self._lock.locked()
+        return self._lock.locked() or bool(self._activeSlots)
 
     def resolveProxy(self) -> str | None:
         override = str(self.readProxyOverride() or "").strip()
         return toProxyUrl(override if override else self.readGlobalProxy())
 
-    def buildBaseArgs(self) -> list[str]:
+    def buildBaseArgs(self, storageDir: Path | None = None) -> list[str]:
         binary = self.runtime.path()
         if not binary:
             raise TaskError("未找到 tdl，请先在设置中安装 Telegram 下载器")
-        args = [binary, "-n", self.readNamespace(), "--storage", f"type=bolt,path={self.storageDir}"]
+        storage = self.storageDir if storageDir is None else storageDir
+        args = [binary, "-n", self.readNamespace(), "--storage", f"type=bolt,path={storage}"]
         proxyUrl = self.resolveProxy()
         if proxyUrl:
             args.extend(["--proxy", proxyUrl])
@@ -381,31 +402,62 @@ class TdlRunner:
                 process.kill()
             await process.wait()
 
+    async def _execCommand(self, args: list[str], onLine: Callable[[str], None] | None = None) -> str:
+        logger.debug("运行 tdl：{}", " ".join(toSafeArgs(args)))
+        execFn = self._subprocessExec if self._subprocessExec is not None else asyncio.create_subprocess_exec
+        process = await execFn(
+            *args,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        lines: list[str] = []
+        try:
+            lines = await readStreamLines(process.stdout, onLine)
+            await process.wait()
+        finally:
+            if process.returncode is None:
+                await self.stopProcess(process)
+        if process.returncode != 0:
+            detail = toSafeOutput(lines[-1], args) if lines else "无输出"
+            raise TaskError(
+                "tdl 执行失败（{code}）：{detail}",
+                code=process.returncode, detail=detail,
+            )
+        return "\n".join(lines)
+
     async def runCommand(self, args: list[str], onLine: Callable[[str], None] | None = None) -> str:
         async with self._lock:
             self.storageDir.mkdir(parents=True, exist_ok=True)
-            logger.debug("运行 tdl：{}", " ".join(toSafeArgs(args)))
-            execFn = self._subprocessExec if self._subprocessExec is not None else asyncio.create_subprocess_exec
-            process = await execFn(
-                *args,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-            )
-            lines: list[str] = []
-            try:
-                lines = await readStreamLines(process.stdout, onLine)
-                await process.wait()
-            finally:
-                if process.returncode is None:
-                    await self.stopProcess(process)
-            if process.returncode != 0:
-                detail = toSafeOutput(lines[-1], args) if lines else "无输出"
-                raise TaskError(
-                    "tdl 执行失败（{code}）：{detail}",
-                    code=process.returncode, detail=detail,
-                )
-            return "\n".join(lines)
+            return await self._execCommand(args, onLine)
+
+    async def _acquireSlot(self) -> int:
+        async with self._slotCondition:
+            while True:
+                limit = max(1, int(self.readMaxConcurrent() or 1))
+                while len(self._activeSlots) >= limit:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(self._slotCondition.wait(), timeout=0.5)
+                    limit = max(1, int(self.readMaxConcurrent() or 1))
+                slot = 0
+                while slot in self._activeSlots:
+                    slot += 1
+                self._activeSlots.add(slot)
+                return slot
+
+    async def _releaseSlot(self, slot: int) -> None:
+        async with self._slotCondition:
+            self._activeSlots.discard(slot)
+            self._slotCondition.notify_all()
+
+    async def _syncWorkerStorage(self, workerStorageDir: Path) -> None:
+        async with self._lock:
+            namespace = str(self.readNamespace() or "").strip()
+            source = self.storageDir / namespace if namespace else None
+            if source is None or not source.exists():
+                workerStorageDir.mkdir(parents=True, exist_ok=True)
+                return
+            copyStorageNamespace(source, workerStorageDir / namespace)
 
     async def probeAuth(self) -> bool:
         args = self.buildBaseArgs() + ["chat", "ls", "-o", "json"]
@@ -533,6 +585,9 @@ class TdlRunner:
 
     async def logout(self) -> bool:
         async with self._lock:
+            workersDir = self.storageDir / "workers"
+            if workersDir.exists():
+                deletePath(workersDir)
             namespace = str(self.readNamespace() or "").strip()
             if not namespace:
                 return False
@@ -581,13 +636,23 @@ class TdlRunner:
         chatId: str,
         *,
         sinceMsgId: int = 0,
+        minMsgId: int = 0,
+        maxMsgId: int = 0,
         limit: int = 50,
         idRange: tuple[int, int] | None = None,
         outputPath: Path | None = None,
     ) -> dict:
         args = self.buildBaseArgs() + ["chat", "export", "-c", chatId]
         if idRange is not None:
-            args.extend(["-T", "id", "-i", f"{idRange[0]},{idRange[1]}"])
+            start = max(1, int(idRange[0]))
+            end = max(start, int(idRange[1]))
+            args.extend(["-T", "id", "-i", f"{start},{end}"])
+        elif minMsgId > 0 or maxMsgId > 0:
+            start = max(1, int(minMsgId))
+            end = int(maxMsgId) if maxMsgId > 0 else 2147483647
+            if end < start:
+                return {"id": chatId, "messages": []}
+            args.extend(["-T", "id", "-i", f"{start},{end}"])
         elif sinceMsgId > 0:
             args.extend(["-T", "id", "-i", f"{sinceMsgId + 1},2147483647"])
         else:
@@ -604,17 +669,26 @@ class TdlRunner:
 
         try:
             await self.runCommand(args)
+            if not path.exists():
+                return {"id": chatId, "messages": []}
+            raw = path.read_text(encoding="utf-8").strip()
+            if not raw:
+                return {"id": chatId, "messages": []}
             try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
+                payload = json.loads(raw)
             except json.JSONDecodeError as error:
                 raise TaskError("无法解析 tdl 导出的消息：{detail}", detail=str(error)) from error
         finally:
             if temporary:
                 path.unlink(missing_ok=True)
 
+        if payload is None:
+            return {"id": chatId, "messages": []}
         if isinstance(payload, list):
             return {"id": chatId, "messages": payload}
         if isinstance(payload, dict):
+            if payload.get("messages") is None:
+                payload = {**payload, "messages": []}
             return payload
         raise TaskError("tdl 导出的消息格式不正确")
 
@@ -623,36 +697,47 @@ class TdlRunner:
         spec: TdlDownloadSpec,
         onProgress: Callable[[TdlProgress], None] | None = None,
     ) -> None:
-        args = self.buildBaseArgs() + ["dl"]
-        if spec.exportFile is not None:
-            args.extend(["-f", str(spec.exportFile)])
-        elif spec.url:
-            link = parseTelegramUrl(spec.url)
-            args.extend(["-u", spec.url])
-            if not (link and link.isSingle):
-                args.append("--group")
-        else:
-            raise TaskError("下载需要导出文件或消息链接")
-        args.extend([
-            "-d", str(spec.outputFolder),
-            "-t", str(spec.threads),
-            "--pool", str(spec.poolSize),
-            "--continue",
-            "--disable-progress-ps",
-        ])
-        if spec.template:
-            args.extend(["--template", spec.template])
-        if spec.useTakeout:
-            args.append("--takeout")
+        slot = await self._acquireSlot()
+        try:
+            workerStorageDir = self.storageDir / "workers" / f"slot-{slot}"
+            await self._syncWorkerStorage(workerStorageDir)
+            args = self.buildBaseArgs(storageDir=workerStorageDir) + ["dl"]
+            if spec.exportFile is not None:
+                args.extend(["-f", str(spec.exportFile)])
+            elif spec.url:
+                link = parseTelegramUrl(spec.url)
+                args.extend(["-u", spec.url])
+                if not (link and link.isSingle):
+                    args.append("--group")
+            else:
+                raise TaskError("下载需要导出文件或消息链接")
+            threads, poolSize = toEffectiveDownloadParams(
+                spec.threads, spec.poolSize, max(1, len(self._activeSlots)),
+            )
+            args.extend([
+                "-d", str(spec.outputFolder),
+                "-t", str(threads),
+                "--pool", str(poolSize),
+                "--continue",
+                "--disable-progress-ps",
+            ])
+            if spec.limit > 0:
+                args.extend(["-l", str(spec.limit)])
+            if spec.template:
+                args.extend(["--template", spec.template])
+            if spec.useTakeout:
+                args.append("--takeout")
 
-        def onLine(line: str) -> None:
-            if onProgress is None:
-                return
-            progress = parseProgress(line)
-            if progress is not None:
-                onProgress(progress)
+            def onLine(line: str) -> None:
+                if onProgress is None:
+                    return
+                progress = parseProgress(line)
+                if progress is not None:
+                    onProgress(progress)
 
-        await self.runCommand(args, onLine=onLine)
+            await self._execCommand(args, onLine=onLine)
+        finally:
+            await self._releaseSlot(slot)
 
 
 def toQrLoginError(screenText: str, args: list[str], code: int) -> TaskError:

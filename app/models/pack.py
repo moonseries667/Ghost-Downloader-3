@@ -314,6 +314,9 @@ class FeaturePack:
     def pages(self) -> list[type[PackPage]]:
         return []
 
+    def bindTaskService(self, taskService) -> None:
+        pass
+
     async def activate(self) -> None:
         pass
 

@@ -309,6 +309,14 @@ class Task:
         return True
 
     @property
+    def concurrencyGroup(self) -> str:
+        return ""
+
+    @property
+    def concurrencyLimit(self) -> int:
+        return 0
+
+    @property
     def lastError(self) -> TaskError | None:
         for step in reversed(self.steps):
             if step.status == TaskStatus.FAILED and step.error:

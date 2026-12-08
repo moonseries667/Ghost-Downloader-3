@@ -21,9 +21,12 @@ class TelegramConfig(PackConfig):
     namespace = ConfigItem("Telegram", "Namespace", "default")
     threads = RangeConfigItem("Telegram", "Threads", 4, RangeValidator(1, 32))
     poolSize = RangeConfigItem("Telegram", "PoolSize", 8, RangeValidator(0, 32))
+    maxConcurrentTasks = RangeConfigItem("Telegram", "MaxConcurrentTasks", 3, RangeValidator(1, 8))
+    groupConcurrency = RangeConfigItem("Telegram", "GroupConcurrency", 2, RangeValidator(1, 4))
     proxyOverride = ConfigItem("Telegram", "ProxyOverride", "")
     inboxChatId = ConfigItem("Telegram", "InboxChatId", "")
     inboxChatTitle = ConfigItem("Telegram", "InboxChatTitle", "")
+    downloadFolder = ConfigItem("Telegram", "DownloadFolder", "")
     useTakeout = ConfigItem("Telegram", "UseTakeout", False, BoolValidator())
 
     def settingGroups(self, parent: QWidget) -> list[CollapsibleSettingCardGroup]:
@@ -63,6 +66,20 @@ class TelegramConfig(PackConfig):
                 FluentIcon.SPEED_HIGH,
                 self.tr("DC 连接池大小"),
                 self.tr("Telegram 数据中心连接池大小，0 表示不限制"),
+                group,
+            ),
+            RangeSettingCard(
+                self.maxConcurrentTasks,
+                FluentIcon.DOWNLOAD,
+                self.tr("同时下载任务数"),
+                self.tr("同时运行的 Telegram 下载任务上限（1–8）"),
+                group,
+            ),
+            RangeSettingCard(
+                self.groupConcurrency,
+                FluentIcon.TILES,
+                self.tr("媒体组内并发数"),
+                self.tr("同一任务内 tdl 并行下载的文件数上限（1–4）"),
                 group,
             ),
             SwitchSettingCard(
@@ -105,6 +122,15 @@ class TelegramConfig(PackConfig):
 
                 statusService.statusChanged.connect(onRuntimeStatusChanged, owner=runtimeCard)
         return [group]
+
+
+def toEffectiveDownloadParams(threads: int, poolSize: int, activeWorkers: int) -> tuple[int, int]:
+    if activeWorkers <= 1:
+        return threads, poolSize
+    perWorkerPool = max(2, 16 // activeWorkers)
+    effectivePool = min(poolSize, perWorkerPool) if poolSize > 0 else perWorkerPool
+    effectiveThreads = min(threads, max(2, 8 // activeWorkers))
+    return effectiveThreads, effectivePool
 
 
 telegramConfig = TelegramConfig()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from urllib.parse import parse_qs, urlsplit
 
@@ -9,6 +10,7 @@ TELEGRAM_HOSTS = {"t.me", "www.t.me", "telegram.me", "www.telegram.me"}
 INVITE_SEGMENTS = {"+", "joinchat"}
 PREVIEW_SEGMENT = "s"
 BUNDLE_NAME_LIMIT = 48
+TITLE_LIMIT = 60
 
 
 @dataclass(frozen=True)
@@ -279,6 +281,24 @@ def buildBundleName(bundle: MediaBundle) -> str:
     if bundle.chatId:
         return f"tg_{bundle.chatId}_{bundle.firstMessageId}"
     return f"tg_{bundle.firstMessageId}"
+
+
+def toBundleDisplayName(caption: str, fileNames: Sequence[str], firstMessageId: int) -> str:
+    for rawLine in str(caption or "").splitlines():
+        line = " ".join(rawLine.split())
+        if line:
+            return f"{line[:TITLE_LIMIT]}..." if len(line) > TITLE_LIMIT else line
+    for name in fileNames:
+        text = str(name or "").strip()
+        if text:
+            return text
+    return f"消息 #{firstMessageId}"
+
+
+def toMessageRange(firstMessageId: int, lastMessageId: int) -> str:
+    if firstMessageId == lastMessageId:
+        return f"#{firstMessageId}"
+    return f"#{firstMessageId}~#{lastMessageId}"
 
 
 def buildExportPayload(chatId: str, items: list[ExportedMediaItem]) -> dict:

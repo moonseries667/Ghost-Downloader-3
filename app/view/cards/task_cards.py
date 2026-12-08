@@ -47,6 +47,7 @@ class ButtonState:
     icon: FluentIcon | None = None
     visible: bool = True
     enabled: bool = True
+    tooltip: str | None = None
 
 
 BUTTON_DEFAULT = ButtonState()
@@ -83,7 +84,14 @@ ETA_FIELD = FieldSpec("eta", FluentIcon.STOP_WATCH, {TaskStatus.RUNNING: toEtaTe
 SIZE_FIELD = FieldSpec("size", FluentIcon.LIBRARY, {None: toSizeText})
 
 TOGGLE_BUTTON = ButtonSpec("toggle", FluentIcon.PLAY, N("TaskCard", "暂停/继续"), PrimaryToolButton, states={
-    TaskStatus.RUNNING: lambda t: ButtonState(icon=FluentIcon.PAUSE, enabled=t.canPause),
+    TaskStatus.RUNNING: lambda t: ButtonState(
+        icon=FluentIcon.PAUSE, enabled=t.canPause, tooltip=N("TaskCard", "暂停")),
+    TaskStatus.WAITING: lambda t: ButtonState(
+        icon=FluentIcon.PAUSE, enabled=t.canPause, tooltip=N("TaskCard", "取消等待")),
+    TaskStatus.PAUSED: lambda t: ButtonState(
+        icon=FluentIcon.PLAY, tooltip=N("TaskCard", "继续")),
+    TaskStatus.FAILED: lambda t: ButtonState(
+        icon=FluentIcon.PLAY, tooltip=N("TaskCard", "重试")),
     TaskStatus.COMPLETED: lambda t: ButtonState(
         icon=FluentIcon.PAUSE if t.isSeeding else None,
         enabled=t.canSeed and (not t.hasOutputFile or isExisting(t.outputPath))),
@@ -192,7 +200,7 @@ class TaskCard(CardWidget):
 
         self.checkBox = CheckBox(self)
         self.iconLabel = ImageLabel(self)
-        self.nameLabel = IconStrongBodyLabel(task.name, self)
+        self.nameLabel = IconStrongBodyLabel("", self)
         self.statusLabel = IconBodyLabel("", FluentIcon.INFO, self)
         self.statusLabel.hide()
 
@@ -214,6 +222,9 @@ class TaskCard(CardWidget):
     def task(self) -> Task:
         return self._task
 
+    def toDisplayName(self) -> str:
+        return self._task.name
+
     def _createProgressBar(self) -> QWidget:
         if self._task.fileSize in {SpecialFileSize.UNKNOWN, SpecialFileSize.NOT_SUPPORTED}:
             return IndeterminateProgressBar(self)
@@ -227,6 +238,7 @@ class TaskCard(CardWidget):
         self.iconLabel.setFixedSize(48, 48)
         self.checkBox.setFixedSize(23, 23)
         self.checkBox.setVisible(False)
+        self.nameLabel.setText(self.toDisplayName())
         self.nameLabel.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         for spec in self.buttons:
             if spec.tooltip:
@@ -290,11 +302,11 @@ class TaskCard(CardWidget):
                 label.setText(text)
                 label.show()
 
+        title = None
         nameFormatter = self.nameFormats.get(task.status)
         if nameFormatter:
-            text = nameFormatter(task, speed, receivedBytes)
-            if text is not None:
-                self.nameLabel.setText(text)
+            title = nameFormatter(task, speed, receivedBytes)
+        self.nameLabel.setText(title if title is not None else self.toDisplayName())
 
         self._refreshForStatus(task)
         self._refreshButtons()
@@ -320,7 +332,7 @@ class TaskCard(CardWidget):
                     datetime.fromtimestamp(task.completedAt).strftime("%Y-%m-%d %H:%M:%S")))
             else:
                 self._setStatus(self.tr("任务已经完成"))
-            self.nameLabel.setText(task.name)
+            self.nameLabel.setText(self.toDisplayName())
             self._refreshIcon()
 
         elif task.status == TaskStatus.FAILED:
@@ -370,13 +382,16 @@ class TaskCard(CardWidget):
             button.setIcon(state.icon if state.icon is not None else spec.icon)
             button.setVisible(state.visible)
             button.setEnabled(state.enabled)
+            tooltip = state.tooltip if state.tooltip is not None else spec.tooltip
+            if tooltip:
+                button.setToolTip(self.tr(tooltip))
 
     def _onToggleClicked(self) -> None:
         if self._task.isSeeding:
             self._taskService.stopSeeding(self._task)
         elif self._task.status == TaskStatus.COMPLETED:
             self._taskService.startSeeding(self._task)
-        elif self._task.status == TaskStatus.RUNNING:
+        elif self._task.status in {TaskStatus.RUNNING, TaskStatus.WAITING}:
             self._taskService.pause(self._task)
         else:
             self._taskService.start(self._task)
@@ -450,6 +465,11 @@ class TaskCard(CardWidget):
             showProgress.triggered.connect(lambda: signalBus.taskPopupRequested.emit(self._task))
             menu.addAction(showProgress)
         menu.addSeparator()
+
+        if self._task.status in {TaskStatus.PAUSED, TaskStatus.WAITING, TaskStatus.FAILED}:
+            startNow = Action(FluentIcon.PLAY, self.tr("立即开始"), self)
+            startNow.triggered.connect(lambda: self._taskService.startNow(self._task))
+            menu.addAction(startNow)
 
         copyUrl = Action(FluentIcon.COPY, self.tr("复制下载链接"), self)
         copyUrl.triggered.connect(lambda: QApplication.instance().clipboardListener.setUrls([self._task.url]))
@@ -578,10 +598,20 @@ class MultiFileTaskCard(TaskCard):
 
     def _refreshForStatus(self, task: Task) -> None:
         super()._refreshForStatus(task)
-        if (task.files and len(task.files) > 1
-                and not self._isFileMissing
-                and task.status in {TaskStatus.WAITING, TaskStatus.COMPLETED}):
-            selected = sum(1 for f in task.files if f.selected)
+        if not task.files or len(task.files) <= 1 or self._isFileMissing:
+            return
+        if task.status in {TaskStatus.RUNNING, TaskStatus.PAUSED}:
+            selectedFiles = [file for file in task.files if file.selected]
+            targetFiles = selectedFiles or task.files
+            completed = sum(1 for file in targetFiles if file.completed)
+            text = (
+                self.tr("任务已经暂停 ({0}/{1} 个文件)")
+                if task.status == TaskStatus.PAUSED
+                else self.tr("{0}/{1} 个文件")
+            )
+            self._setStatus(text.format(completed, len(targetFiles)))
+        elif task.status in {TaskStatus.WAITING, TaskStatus.COMPLETED}:
+            selected = sum(1 for file in task.files if file.selected)
             self.statusLabel.setText(
                 self.tr("{0}/{1} 个文件").format(selected, len(task.files))
             )
