@@ -78,3 +78,33 @@ async def test_activate_refreshes_account_when_cookie_is_set(quarkOrigin):
         await asyncio.sleep(0.02)
     assert pack.account.nickname == "测试用户"
     assert pack.account.vip == "超级会员"
+
+
+async def test_activate_triggers_expired_temp_cleanup_when_enabled(quarkOrigin, config):
+    import asyncio
+
+    from app.config.cfg import cfg
+    from app.services.coroutine_runner import CoroutineRunner
+    from quark_pack.config import quarkConfig
+
+    quarkOrigin.drive["0"] = [{"fid": "tmp-root", "file_name": "_ghd_tmp", "size": 0, "dir": True}]
+    quarkOrigin.drive["tmp-root"] = [
+        {"fid": "old-fid", "file_name": "s_old00001", "size": 0, "dir": True, "updated_at": 1000},
+    ]
+    loop = asyncio.get_running_loop()
+    runner = CoroutineRunner(loop.call_soon, loop=loop)
+    pack = QuarkPack(SimpleNamespace(coroutineRunner=runner))
+    cfg.set(quarkConfig.cookie, "__pus=fake-pus-value")
+    cfg.set(quarkConfig.tempCleanMode, "purge")
+    cfg.set(quarkConfig.tempRetentionHours, 24)
+    pack.client = buildQuarkClient(quarkOrigin, readCookie=lambda: str(quarkConfig.cookie.value or ""))
+    pack.account.client = pack.client
+
+    await pack.activate()
+    for _ in range(100):
+        if quarkOrigin.recycleRemoveBodies:
+            break
+        await asyncio.sleep(0.02)
+
+    assert quarkOrigin.deleteBodies == [{"action_type": 2, "filelist": ["old-fid"], "exclude_fids": []}]
+    assert quarkOrigin.recycleRemoveBodies == [{"select_mode": 2, "record_list": ["rec-old-fid"]}]

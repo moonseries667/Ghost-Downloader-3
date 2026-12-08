@@ -13,7 +13,7 @@ import qfluentwidgets
 from PySide6.QtCore import QModelIndex, QTimer, Qt
 from PySide6.QtWidgets import QDialog, QWidget
 from qfluentwidgets import (
-    FluentIcon, MessageBox, RangeSettingCard, SimpleCardWidget, SwitchSettingCard, Theme,
+    ComboBoxSettingCard, FluentIcon, MessageBox, RangeSettingCard, SimpleCardWidget, Theme,
 )
 
 from app.config.cfg import cfg
@@ -385,7 +385,9 @@ async def test_setting_group_has_login_concurrency_and_cleanup(config, quarkOrig
     cards = [group.cardLayout.itemAt(index).widget() for index in range(group.cardLayout.count())]
     assert isinstance(cards[0], QuarkLoginSettingCard)
     assert isinstance(cards[1], RangeSettingCard)
-    assert isinstance(cards[2], SwitchSettingCard)
+    assert isinstance(cards[2], ComboBoxSettingCard)
+    assert isinstance(cards[3], RangeSettingCard)
+    assert isinstance(cards[4], RangeSettingCard)
 
 
 async def test_login_card_shows_profile_then_logout(config, quarkOrigin, qtbot):
@@ -477,11 +479,15 @@ async def test_quark_page_lists_drive_and_queues_selected_download(config, quark
     assert quarkOrigin.deleteBodies == []
 
 
-async def test_clean_temp_deletes_only_idle_folder(config, quarkOrigin, qtbot):
+async def test_clean_temp_deletes_only_idle_folder_and_temp_recycle_residues(config, quarkOrigin, qtbot):
     quarkOrigin.drive["0"] = [{"fid": "tmp-root", "file_name": "_ghd_tmp", "size": 0, "dir": True}]
     quarkOrigin.drive["tmp-root"] = [
-        {"fid": "idle-fid", "file_name": "idle-task", "size": 0, "dir": True},
-        {"fid": "busy-fid", "file_name": "busy-task", "size": 0, "dir": True},
+        {"fid": "idle-fid", "file_name": "s_idle01", "size": 0, "dir": True},
+        {"fid": "busy-fid", "file_name": "s_busy01", "size": 0, "dir": True},
+    ]
+    quarkOrigin.recycleEntries = [
+        {"record_id": "rec-old-tmp", "fid": "old-tmp-fid", "file_name": "s_old001", "dir": True},
+        {"record_id": "rec-user-dir", "fid": "user-dir-fid", "file_name": "个人资料", "dir": True},
     ]
     pack = buildPack(quarkOrigin)
     pack.account.setCookie("__pus=fake-pus-value; __puus=fake-puus-value")
@@ -499,31 +505,38 @@ async def test_clean_temp_deletes_only_idle_folder(config, quarkOrigin, qtbot):
         dialogs[-1].yesButton.click()
         timer.stop()
 
-    QuarkTask.activeTempFolderNames.add("busy-task")
+    QuarkTask.acquireTempFolder("s_busy01")
     timer = QTimer()
     timer.setInterval(20)
     timer.timeout.connect(answerDialog)
     try:
         timer.start()
         page.findChild(QWidget, "cleanTempButton").click()
-        await waitUi(lambda: bool(quarkOrigin.deleteBodies))
+        await waitUi(lambda: len(quarkOrigin.recycleRemoveBodies) >= 2)
     finally:
         timer.stop()
-        QuarkTask.activeTempFolderNames.discard("busy-task")
+        QuarkTask.releaseTempFolder("s_busy01")
 
     assert contents
-    assert "1" in contents[0]
+    assert "1 个空闲临时目录" in contents[0]
+    assert "1 条回收站临时目录残留" in contents[0]
     filelist = quarkOrigin.deleteBodies[0]["filelist"]
     assert filelist == ["idle-fid"]
     assert "0" not in filelist
     assert "busy-fid" not in filelist
     assert "tmp-root" not in filelist
+    removedRecords = [rid for body in quarkOrigin.recycleRemoveBodies for rid in body["record_list"]]
+    assert removedRecords == ["rec-idle-fid", "rec-old-tmp"]
+    assert [item["record_id"] for item in quarkOrigin.recycleEntries] == ["rec-user-dir"]
 
 
 async def test_clean_temp_without_idle_folder_skips_confirm(config, quarkOrigin, qtbot):
     quarkOrigin.drive["0"] = [{"fid": "tmp-root", "file_name": "_ghd_tmp", "size": 0, "dir": True}]
     quarkOrigin.drive["tmp-root"] = [
-        {"fid": "busy-fid", "file_name": "busy-task", "size": 0, "dir": True},
+        {"fid": "busy-fid", "file_name": "s_busy01", "size": 0, "dir": True},
+    ]
+    quarkOrigin.recycleEntries = [
+        {"record_id": "rec-user-dir", "fid": "user-dir-fid", "file_name": "个人资料", "dir": True},
     ]
     pack = buildPack(quarkOrigin)
     pack.account.setCookie("__pus=fake-pus-value; __puus=fake-puus-value")
@@ -538,7 +551,7 @@ async def test_clean_temp_without_idle_folder_skips_confirm(config, quarkOrigin,
             if dialog.isVisible():
                 contents.append(dialog.contentLabel.text())
 
-    QuarkTask.activeTempFolderNames.add("busy-task")
+    QuarkTask.acquireTempFolder("s_busy01")
     timer = QTimer()
     timer.setInterval(20)
     timer.timeout.connect(recordDialog)
@@ -548,10 +561,11 @@ async def test_clean_temp_without_idle_folder_skips_confirm(config, quarkOrigin,
         await waitUi(lambda: "没有需要清理" in page.shareStatus.text())
     finally:
         timer.stop()
-        QuarkTask.activeTempFolderNames.discard("busy-task")
+        QuarkTask.releaseTempFolder("s_busy01")
 
     assert contents == []
     assert quarkOrigin.deleteBodies == []
+    assert quarkOrigin.recycleRemoveBodies == []
     assert page.cleanTempButton.isEnabled()
 
 

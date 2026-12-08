@@ -45,7 +45,9 @@ async def test_config_defaults(config):
     assert quarkConfig.cookie.value == ""
     assert quarkConfig.subworkerCount.value == 8
     assert quarkConfig.subworkerCount.range == (1, 32)
-    assert quarkConfig.shouldCleanTempAfterDone.value is True
+    assert quarkConfig.tempCleanMode.value == "purge"
+    assert quarkConfig.tempRetentionHours.value == 24
+    assert quarkConfig.tempRetentionHours.range == (0, 168)
 
 
 async def test_pack_exposes_account():

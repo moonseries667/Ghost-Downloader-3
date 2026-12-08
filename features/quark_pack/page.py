@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -38,6 +39,12 @@ if TYPE_CHECKING:
 ROOT_FID = "0"
 ROOT_TITLE = "根目录"
 BREADCRUMB_SEPARATOR = " > "
+
+
+@dataclass(frozen=True)
+class TempCleanupPlan:
+    folderFids: list[str]
+    recycleRecordIds: list[str]
 
 
 class DriveRow(SimpleCardWidget):
@@ -336,20 +343,24 @@ class QuarkPage(PackPage, QWidget):
         task.client = client
         return task
 
-    async def _fetchIdleTempFolders(self) -> list[str]:
+    async def _fetchTempCleanupPlan(self) -> TempCleanupPlan:
         folders = await self._pack.client.fetchTempFolders()
         activeNames = QuarkTask.activeTempFolderNames
-        return [
+        folderFids = [
             entry.fid for entry in folders
             if entry.fid and entry.fid != ROOT_FID and entry.name not in activeNames
         ]
+        recycleEntries = await self._pack.client.fetchTempRecycleResidues()
+        recycleRecordIds = [entry.recordId for entry in recycleEntries if entry.recordId]
+        return TempCleanupPlan(folderFids=folderFids, recycleRecordIds=recycleRecordIds)
 
-    async def _deleteTempFolders(self, fids: list[str]) -> list[str]:
-        targets = [fid for fid in fids if fid and fid != ROOT_FID]
-        if not targets:
-            return []
-        await self._pack.client.deleteRemote(targets)
-        return targets
+    async def _executeTempCleanupPlan(self, plan: TempCleanupPlan) -> TempCleanupPlan:
+        folderFids = [fid for fid in plan.folderFids if fid and fid != ROOT_FID]
+        if folderFids:
+            await self._pack.client.purgeRemote(folderFids)
+        if plan.recycleRecordIds:
+            await self._pack.client.removeRecycleRecords(plan.recycleRecordIds)
+        return TempCleanupPlan(folderFids=folderFids, recycleRecordIds=list(plan.recycleRecordIds))
 
     def _onTabChanged(self, routeKey: str) -> None:
         self.stack.setCurrentWidget(self.driveTab if routeKey == "drive" else self.shareTab)
@@ -403,24 +414,25 @@ class QuarkPage(PackPage, QWidget):
 
     def _onCleanTemp(self) -> None:
         self.cleanTempButton.setEnabled(False)
-        self.shareStatus.setText(self.tr("正在查询临时目录..."))
+        self.shareStatus.setText(self.tr("正在查询临时目录与回收站残留..."))
         self._pack.submit(
-            self._fetchIdleTempFolders(),
-            done=self._onIdleTempFoldersFetched,
+            self._fetchTempCleanupPlan(),
+            done=self._onTempCleanupPlanFetched,
             failed=self._onTempFoldersFailed,
             owner=self,
         )
 
-    def _onIdleTempFoldersFetched(self, fids: list[str]) -> None:
-        if not fids:
+    def _onTempCleanupPlanFetched(self, plan: TempCleanupPlan) -> None:
+        if not plan.folderFids and not plan.recycleRecordIds:
             self.cleanTempButton.setEnabled(True)
-            self.shareStatus.setText(self.tr("没有需要清理的临时目录"))
+            self.shareStatus.setText(self.tr("没有需要清理的临时目录或回收站残留"))
             return
         dialog = MessageBox(
-            self.tr("清理临时目录"),
-            self.tr("将删除 {count} 个已结束任务留下的临时目录，正在下载的临时目录会保留。").format(
-                count=len(fids),
-            ),
+            self.tr("清理临时目录残留"),
+            self.tr(
+                "将彻底清除 {folderCount} 个空闲临时目录及 {recycleCount} 条回收站临时目录残留，"
+                "正在下载的临时目录会保留。"
+            ).format(folderCount=len(plan.folderFids), recycleCount=len(plan.recycleRecordIds)),
             self,
         )
         isConfirmed = bool(dialog.exec())
@@ -430,8 +442,8 @@ class QuarkPage(PackPage, QWidget):
             self.shareStatus.setText("")
             return
         self._pack.submit(
-            self._deleteTempFolders(fids),
-            done=self._onTempFoldersDeleted,
+            self._executeTempCleanupPlan(plan),
+            done=self._onTempCleanupDone,
             failed=self._onTempFoldersFailed,
             owner=self,
         )
@@ -518,9 +530,14 @@ class QuarkPage(PackPage, QWidget):
     def _onDriveTaskFailed(self, error: Exception) -> None:
         self.driveStatus.setText(str(error))
 
-    def _onTempFoldersDeleted(self, fids: list[str]) -> None:
+    def _onTempCleanupDone(self, plan: TempCleanupPlan) -> None:
         self.cleanTempButton.setEnabled(True)
-        self.shareStatus.setText(self.tr("已清理 {count} 个临时目录").format(count=len(fids)))
+        self.shareStatus.setText(
+            self.tr("已彻底清除 {folderCount} 个临时目录和 {recycleCount} 条回收站残留").format(
+                folderCount=len(plan.folderFids),
+                recycleCount=len(plan.recycleRecordIds),
+            )
+        )
 
     def _onTempFoldersFailed(self, error: Exception) -> None:
         self.cleanTempButton.setEnabled(True)

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import re
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.parse import urlencode, urlsplit
@@ -18,8 +20,12 @@ AUTH_BASE = "https://uop.quark.cn"
 PAN_REFERER = "https://pan.quark.cn/"
 PAN_ORIGIN = "https://pan.quark.cn"
 TEMP_FOLDER_NAME = "_ghd_tmp"
+TEMP_SHARE_PREFIX = "s_"
+TEMP_RECYCLE_NAME_PATTERN = re.compile(r"^(?:_ghd_tmp|tsk_[0-9a-f]{32}|s_[A-Za-z0-9]{6,32})$")
 PAGE_SIZE = 50
 MAX_PAGES = 100
+RECYCLE_SCAN_MAX_PAGES = 10
+RECYCLE_POLL_DELAYS = (0.3, 0.8)
 SAVE_BATCH_SIZE = 50
 TASK_STATUS_DONE = 2
 TASK_STATUS_FAILED = 3
@@ -94,6 +100,16 @@ class DriveEntry:
     name: str
     size: int
     isDir: bool
+    updatedAt: int = 0
+
+
+@dataclass(frozen=True)
+class RecycleEntry:
+    recordId: str
+    fid: str
+    name: str
+    isDir: bool
+    size: int = 0
 
 
 @dataclass(frozen=True)
@@ -305,6 +321,22 @@ def toInt(value: object) -> int:
         return 0
 
 
+def toEpochSeconds(value: object) -> int:
+    raw = toInt(value)
+    if raw <= 0:
+        return 0
+    return raw // 1000 if raw >= 10**11 else raw
+
+
+def toShareTempFolderName(pwdId: str, fallbackId: str) -> str:
+    clean = str(pwdId or "").strip()
+    return f"{TEMP_SHARE_PREFIX}{clean}" if clean else str(fallbackId)
+
+
+def isTempFolderName(name: str) -> bool:
+    return bool(TEMP_RECYCLE_NAME_PATTERN.match(str(name or "").strip()))
+
+
 def isDirectory(item: dict) -> bool:
     return bool(item.get("dir"))
 
@@ -355,11 +387,32 @@ def mapSavedFids(
 
 
 def toDriveEntry(item: dict) -> DriveEntry:
+    updatedAt = 0
+    for key in ("updated_at", "l_updated_at", "created_at", "l_created_at"):
+        ts = toEpochSeconds(item.get(key))
+        if ts > 0:
+            updatedAt = ts
+            break
     return DriveEntry(
         fid=str(item.get("fid") or ""),
         name=str(item.get("file_name") or ""),
         size=toInt(item.get("size")),
         isDir=isDirectory(item),
+        updatedAt=updatedAt,
+    )
+
+
+def toRecycleEntry(item: dict) -> RecycleEntry:
+    if "dir" in item and item.get("dir") is not None:
+        isDir = bool(item.get("dir"))
+    else:
+        isDir = toInt(item.get("file_type")) == 0
+    return RecycleEntry(
+        recordId=str(item.get("record_id") or ""),
+        fid=str(item.get("fid") or ""),
+        name=str(item.get("file_name") or ""),
+        isDir=isDir,
+        size=toInt(item.get("size")),
     )
 
 
@@ -690,16 +743,16 @@ class QuarkClient:
             children = await self.fetchDriveFiles(fid)
         return await self._collectDriveTree(children, relativePath, seen, semaphore)
 
-    async def ensureTempFolder(self, taskId: str) -> str:
+    async def ensureTempFolder(self, folderName: str) -> str:
         async with self._tempFolderLock:
             root = await self.fetchDriveFiles("0")
             tempRoot = next((entry for entry in root if entry.isDir and entry.name == TEMP_FOLDER_NAME), None)
             tempRootFid = tempRoot.fid if tempRoot is not None else await self.createFolder("0", TEMP_FOLDER_NAME)
             children = await self.fetchDriveFiles(tempRootFid)
-            existing = next((entry for entry in children if entry.isDir and entry.name == taskId), None)
+            existing = next((entry for entry in children if entry.isDir and entry.name == folderName), None)
             if existing is not None:
                 return existing.fid
-            return await self.createFolder(tempRootFid, taskId)
+            return await self.createFolder(tempRootFid, folderName)
 
     async def fetchTempFolders(self) -> list[DriveEntry]:
         root = await self.fetchDriveFiles("0")
@@ -735,6 +788,7 @@ class QuarkClient:
         onFolderReady: Callable[[str], None] | None = None,
         onBatchSaved: Callable[[dict[str, str]], None] | None = None,
         usedFids: set[str] | None = None,
+        reuseExisting: bool = False,
     ) -> SaveResult:
         if not files:
             raise TaskError("没有可转存的文件")
@@ -744,8 +798,17 @@ class QuarkClient:
             onFolderReady(folderFid)
         savedFidBySource: dict[str, str] = {}
         used: set[str] = set(usedFids or ())
+        remaining = files
+        if reuseExisting:
+            existingEntries = await self.fetchDriveFiles(folderFid)
+            reused, remaining = self._matchReusableEntries(files, existingEntries, used)
+            if reused:
+                savedFidBySource.update(reused)
+                used.update(reused.values())
+                if onBatchSaved is not None:
+                    onBatchSaved(reused)
         remoteTaskId = ""
-        for pdirFid, group in groupShareEntries(files):
+        for pdirFid, group in groupShareEntries(remaining):
             for offset in range(0, len(group), self.saveBatchSize):
                 batch = group[offset:offset + self.saveBatchSize]
                 payload = await self.requestJson(
@@ -781,7 +844,27 @@ class QuarkClient:
             savedFidBySource=savedFidBySource,
         )
 
-    async def pollSaveTask(self, remoteTaskId: str, folderFid: str) -> tuple[list[str] | None, list[DriveEntry]]:
+    def _matchReusableEntries(
+        self,
+        files: list[ShareEntry],
+        existingEntries: list[DriveEntry],
+        used: set[str],
+    ) -> tuple[dict[str, str], list[ShareEntry]]:
+        sourceCounts = Counter(entry.name for entry in files)
+        candidates = [item for item in existingEntries if not item.isDir and item.fid and item.fid not in used]
+        remoteCounts = Counter(item.name for item in candidates)
+        byName = {item.name: item for item in candidates if remoteCounts[item.name] == 1}
+        reused: dict[str, str] = {}
+        remaining: list[ShareEntry] = []
+        for entry in files:
+            match = byName.get(entry.name) if sourceCounts[entry.name] == 1 else None
+            if match is not None and match.size == entry.size and match.fid not in used:
+                reused[entry.fid] = match.fid
+            else:
+                remaining.append(entry)
+        return reused, remaining
+
+    async def pollTask(self, remoteTaskId: str) -> dict:
         for index in range(SAVE_POLL_LIMIT):
             payload = await self.requestJson(
                 "GET", f"{self.driveBase}/task",
@@ -790,22 +873,26 @@ class QuarkClient:
             data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
             status = toInt(data.get("status"))
             if status == TASK_STATUS_DONE:
-                saved = data.get("save_as") if isinstance(data.get("save_as"), dict) else {}
-                fids = saved.get("save_as_top_fids") if isinstance(saved, dict) else None
-                if isinstance(fids, list) and fids:
-                    return [str(fid) for fid in fids], []
-                entries = await self.fetchDriveFiles(folderFid)
-                return None, entries
+                return data
             if status == TASK_STATUS_FAILED:
                 reason = toTaskFailureReason(data, payload)
                 codeNumber = toCodeNumber(data.get("code") or payload.get("code"))
                 known = toKnownDriveError(codeNumber, reason)
                 if known is not None:
                     raise known
-                raise TaskError("转存失败：{detail}", detail=sanitize(reason or "任务失败"))
+                raise TaskError("网盘任务失败：{detail}", detail=sanitize(reason or "任务失败"))
             delay = SAVE_POLL_INTERVALS[min(index, len(SAVE_POLL_INTERVALS) - 1)]
             await asyncio.sleep(delay)
-        raise TaskError("转存超时，请稍后重试")
+        raise TaskError("网盘任务超时，请稍后重试")
+
+    async def pollSaveTask(self, remoteTaskId: str, folderFid: str) -> tuple[list[str] | None, list[DriveEntry]]:
+        data = await self.pollTask(remoteTaskId)
+        saved = data.get("save_as") if isinstance(data.get("save_as"), dict) else {}
+        fids = saved.get("save_as_top_fids") if isinstance(saved, dict) else None
+        if isinstance(fids, list) and fids:
+            return [str(fid) for fid in fids], []
+        entries = await self.fetchDriveFiles(folderFid)
+        return None, entries
 
     async def fetchDownloadUrls(self, fids: list[str]) -> dict[str, DownloadLink]:
         uniqueFids = list(dict.fromkeys(str(fid) for fid in fids if str(fid)))
@@ -833,20 +920,103 @@ class QuarkClient:
                     links[fid] = DownloadLink(fid=fid, url=url)
         return links
 
-    async def deleteRemote(self, fids: list[str]) -> None:
-        if not fids:
+    async def deleteRemote(self, fids: list[str], *, waitTask: bool = False) -> None:
+        targets = [str(fid) for fid in fids if str(fid)]
+        if not targets:
             return
-        if any(str(fid) == "0" for fid in fids):
+        if any(fid == "0" for fid in targets):
             raise TaskError("拒绝删除网盘根目录")
-        await self.requestJson(
+        payload = await self.requestJson(
             "POST", f"{self.driveBase}/file/delete",
             query=self.driveQuery(),
             body={
                 "action_type": 2,
-                "filelist": [str(fid) for fid in fids],
+                "filelist": targets,
                 "exclude_fids": [],
             },
         )
+        if waitTask:
+            data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+            remoteTaskId = str(data.get("task_id") or "")
+            if remoteTaskId:
+                await self.pollTask(remoteTaskId)
+
+    async def fetchRecycleEntries(self, *, maxPages: int = RECYCLE_SCAN_MAX_PAGES) -> list[RecycleEntry]:
+        entries: list[RecycleEntry] = []
+        for page in range(1, max(1, maxPages) + 1):
+            payload = await self.requestJson(
+                "GET", f"{self.driveBase}/file/recycle/list",
+                query=self.driveQuery({"_page": page, "_size": self.pageSize}),
+            )
+            data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+            pageItems = data.get("list") if isinstance(data.get("list"), list) else []
+            dictItems = [item for item in pageItems if isinstance(item, dict)]
+            entries.extend(toRecycleEntry(item) for item in dictItems)
+            if self.isLastPage(payload, dictItems, page):
+                break
+        return entries
+
+    async def removeRecycleRecords(self, recordIds: list[str]) -> None:
+        uniqueIds = list(dict.fromkeys(str(recordId) for recordId in recordIds if str(recordId)))
+        if not uniqueIds:
+            return
+        for offset in range(0, len(uniqueIds), self.saveBatchSize):
+            batch = uniqueIds[offset:offset + self.saveBatchSize]
+            await self.requestJson(
+                "POST", f"{self.driveBase}/file/recycle/remove",
+                query=self.driveQuery(),
+                body={"select_mode": 2, "record_list": batch},
+            )
+
+    async def purgeRemote(self, fids: list[str]) -> None:
+        targets = list(dict.fromkeys(str(fid) for fid in fids if str(fid)))
+        if not targets:
+            return
+        await self.deleteRemote(targets, waitTask=True)
+        targetSet = set(targets)
+        matchedByFid: dict[str, str] = {}
+        for delay in (0.0, *RECYCLE_POLL_DELAYS):
+            if delay > 0:
+                await asyncio.sleep(delay)
+            for page in range(1, RECYCLE_SCAN_MAX_PAGES + 1):
+                payload = await self.requestJson(
+                    "GET", f"{self.driveBase}/file/recycle/list",
+                    query=self.driveQuery({"_page": page, "_size": self.pageSize}),
+                )
+                data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+                pageItems = data.get("list") if isinstance(data.get("list"), list) else []
+                dictItems = [item for item in pageItems if isinstance(item, dict)]
+                for item in dictItems:
+                    entry = toRecycleEntry(item)
+                    if entry.fid in targetSet and entry.recordId:
+                        matchedByFid[entry.fid] = entry.recordId
+                if len(matchedByFid) >= len(targetSet) or self.isLastPage(payload, dictItems, page):
+                    break
+            if len(matchedByFid) >= len(targetSet):
+                break
+        if matchedByFid:
+            await self.removeRecycleRecords(list(matchedByFid.values()))
+        missing = targetSet - set(matchedByFid)
+        if missing:
+            logger.warning("夸克回收站未找到待彻底清除的记录 fids={}", sorted(missing))
+
+    async def cleanRemoteTemp(self, fids: list[str], mode: str) -> None:
+        if mode == "keep":
+            return
+        if mode == "recycle":
+            await self.deleteRemote(fids)
+            return
+        if mode == "purge":
+            await self.purgeRemote(fids)
+            return
+        raise ValueError(f"Unsupported tempCleanMode: {mode}")
+
+    async def fetchTempRecycleResidues(self) -> list[RecycleEntry]:
+        entries = await self.fetchRecycleEntries()
+        return [
+            entry for entry in entries
+            if entry.isDir and entry.recordId and isTempFolderName(entry.name)
+        ]
 
     async def fetchQrToken(self) -> QrToken:
         requestId = str(uuid4())

@@ -5,7 +5,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 from typing import Any, ClassVar
 
 from loguru import logger
@@ -15,7 +15,7 @@ from app.platform.filesystem import deletePath
 from http_pack.task import HttpTaskStep
 from .client import (
     DOWNLOAD_URL_BATCH_SIZE, NON_RETRYABLE_SAVE_KINDS, QUARK_PC_UA,
-    DownloadLink, DriveEntry, QuarkClient, ShareEntry, readConfigCookie,
+    DownloadLink, DriveEntry, QuarkClient, ShareEntry, readConfigCookie, toShareTempFolderName,
 )
 from .config import quarkConfig
 from .transfer import LINK_RETRY_LIMIT, LINK_TTL, buildDownloadClient, runStepTransfer
@@ -187,6 +187,7 @@ class QuarkTask(Task):
     canEdit = True
     fileType = QuarkFile
     activeTempFolderNames: ClassVar[set[str]] = set()
+    _activeTempFolderCounts: ClassVar[dict[str, int]] = {}
     sourceKind: str = "share"
     pwdId: str = ""
     passcode: str = ""
@@ -206,6 +207,28 @@ class QuarkTask(Task):
             for file in self.files:
                 if file.index not in existing:
                     self.addStep(QuarkStep.fromFile(file, self))
+
+    @classmethod
+    def acquireTempFolder(cls, name: str) -> None:
+        if not name:
+            return
+        cls._activeTempFolderCounts[name] = cls._activeTempFolderCounts.get(name, 0) + 1
+        cls.activeTempFolderNames.add(name)
+
+    @classmethod
+    def releaseTempFolder(cls, name: str) -> None:
+        if not name:
+            return
+        count = cls._activeTempFolderCounts.get(name, 0) - 1
+        if count > 0:
+            cls._activeTempFolderCounts[name] = count
+        else:
+            cls._activeTempFolderCounts.pop(name, None)
+            cls.activeTempFolderNames.discard(name)
+
+    @property
+    def tempFolderName(self) -> str:
+        return toShareTempFolderName(self.pwdId, self.taskId)
 
     def reset(self) -> TaskStatus:
         self._downloadLinks.clear()
@@ -352,8 +375,9 @@ class QuarkTask(Task):
             self.client = QuarkClient()
         client = self.client
         isShare = self.sourceKind == "share"
+        tempFolderName = self.tempFolderName if isShare else ""
         if isShare:
-            self.activeTempFolderNames.add(self.taskId)
+            self.acquireTempFolder(tempFolderName)
         downloadClient: Any = None
         try:
             if isShare:
@@ -425,7 +449,7 @@ class QuarkTask(Task):
             if createdClient:
                 client.close()
             if isShare:
-                self.activeTempFolderNames.discard(self.taskId)
+                self.releaseTempFolder(tempFolderName)
 
     async def savePending(self, client: QuarkClient) -> None:
         pending = [file for file in self.files if file.selected and not file.completed and not file.savedFid]
@@ -453,11 +477,12 @@ class QuarkTask(Task):
                 self.pwdId,
                 self.stoken,
                 [shareEntryFromFile(file) for file in remaining],
-                self.taskId,
+                self.tempFolderName,
                 folderFid=self.tempFolderFid,
                 onFolderReady=onFolderReady,
                 onBatchSaved=onBatchSaved,
                 usedFids={file.savedFid for file in self.files if file.savedFid},
+                reuseExisting=True,
             )
             self.tempFolderFid = result.folderFid
             for file in remaining:
@@ -482,8 +507,13 @@ class QuarkTask(Task):
     async def _cleanEmptyTemp(self, client: QuarkClient) -> None:
         folderFid = self.tempFolderFid
         self.tempFolderFid = ""
+        if not folderFid or self._activeTempFolderCounts.get(self.tempFolderName, 0) > 1:
+            return
+        mode = str(quarkConfig.tempCleanMode.value or "purge")
         try:
-            await client.deleteRemote([folderFid])
+            if await client.fetchDriveFiles(folderFid):
+                return
+            await client.cleanRemoteTemp([folderFid], mode)
         except Exception as error:
             logger.warning("清理空夸克临时目录失败 {}", type(error).__name__)
 
@@ -499,14 +529,52 @@ class QuarkTask(Task):
     async def cleanTemp(self, client: QuarkClient) -> None:
         if self.status != TaskStatus.COMPLETED or self.sourceKind != "share":
             return
-        if not quarkConfig.shouldCleanTempAfterDone.value or not self.tempFolderFid:
+        mode = str(quarkConfig.tempCleanMode.value or "purge")
+        if mode == "keep":
             return
-        folderFid = self.tempFolderFid
-        try:
-            await client.deleteRemote([folderFid])
-        except Exception as error:
-            logger.warning("清理夸克临时目录失败 {}", type(error).__name__)
+        retentionHours = int(quarkConfig.tempRetentionHours.value)
+        if retentionHours <= 0:
+            if not self.tempFolderFid or self._activeTempFolderCounts.get(self.tempFolderName, 0) > 1:
+                return
+            folderFid = self.tempFolderFid
+            try:
+                await client.cleanRemoteTemp([folderFid], mode)
+            except Exception as error:
+                logger.warning("清理夸克临时目录失败 {}", type(error).__name__)
+                return
+            self.tempFolderFid = ""
+            for file in self.files:
+                file.savedFid = ""
             return
-        self.tempFolderFid = ""
-        for file in self.files:
-            file.savedFid = ""
+        await cleanExpiredTempFolders(client, mode=mode, retentionHours=retentionHours)
+
+
+async def cleanExpiredTempFolders(
+    client: QuarkClient,
+    *,
+    mode: str | None = None,
+    retentionHours: int | None = None,
+    now: float | None = None,
+) -> list[str]:
+    activeMode = str(quarkConfig.tempCleanMode.value if mode is None else mode)
+    hours = int(quarkConfig.tempRetentionHours.value if retentionHours is None else retentionHours)
+    if activeMode == "keep" or hours <= 0:
+        return []
+    currentTime = time() if now is None else float(now)
+    cutoff = hours * 3600
+    try:
+        folders = await client.fetchTempFolders()
+        expiredFids = [
+            entry.fid for entry in folders
+            if entry.fid and entry.fid != "0"
+            and entry.name not in QuarkTask.activeTempFolderNames
+            and entry.updatedAt > 0
+            and currentTime - entry.updatedAt >= cutoff
+        ]
+        if not expiredFids:
+            return []
+        await client.cleanRemoteTemp(expiredFids, activeMode)
+        return expiredFids
+    except Exception as error:
+        logger.warning("清理过期夸克临时目录失败 {}", type(error).__name__)
+        return []

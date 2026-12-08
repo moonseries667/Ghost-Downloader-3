@@ -99,6 +99,10 @@ class QuarkOrigin:
         self.createFolderDelay = 0.0
         self.downloadRoot = "https://download.example"
         self.deleteBodies: list[dict] = []
+        self.recycleEntries: list[dict] = []
+        self.recycleRemoveBodies: list[dict] = []
+        self.recycleAppearAfter = 0
+        self.recycleListHits = 0
         self.qrScript = ["waiting", "scanned", "success"]
         self.qrCursor = 0
         self.successGate = None
@@ -155,7 +159,20 @@ class QuarkOrigin:
             ]
             return web.json_response({"code": 0, "status": 200, "message": "ok", "data": rows})
         if path.endswith("/file/delete"):
-            self.deleteBodies.append(body or {})
+            return self.deleteResponse(body or {})
+        if path.endswith("/file/recycle/list"):
+            self.recycleListHits += 1
+            if self.recycleListHits <= self.recycleAppearAfter:
+                return self.pageOf([], request.query)
+            return self.pageOf(self.recycleEntries, request.query)
+        if path.endswith("/file/recycle/remove"):
+            payload = body or {}
+            self.recycleRemoveBodies.append(payload)
+            removed = {str(rid) for rid in payload.get("record_list") or []}
+            self.recycleEntries = [
+                item for item in self.recycleEntries
+                if str(item.get("record_id") or "") not in removed
+            ]
             return self.ok({})
         if path.endswith("/task"):
             return self.taskResponse(request)
@@ -248,6 +265,29 @@ class QuarkOrigin:
             if str(body.get("pdir_fid") or "") not in self.omitSaveAsFor:
                 data["save_as"] = {"save_as_top_fids": self.fidsFor(body)}
         return web.json_response({"code": 0, "status": 200, "message": "ok", "data": data})
+
+    def deleteResponse(self, body: dict) -> web.StreamResponse:
+        self.deleteBodies.append(body)
+        targets = {str(fid) for fid in body.get("filelist") or []}
+        for folder, items in list(self.drive.items()):
+            kept = []
+            for item in items:
+                fid = str(item.get("fid") or "")
+                if fid in targets:
+                    if not any(str(r.get("fid") or "") == fid for r in self.recycleEntries):
+                        self.recycleEntries.append({
+                            "record_id": f"rec-{fid}",
+                            "fid": fid,
+                            "file_name": item.get("file_name", ""),
+                            "dir": item.get("dir", False),
+                            "size": item.get("size", 0),
+                        })
+                else:
+                    kept.append(item)
+            self.drive[folder] = kept
+        taskId = f"task-delete-{len(self.deleteBodies)}"
+        self.taskPolls[taskId] = max(0, self.taskDoneAfter - 1)
+        return self.ok({"task_id": taskId})
 
     def createFolder(self, body: dict) -> web.StreamResponse:
         pdir = str(body.get("pdir_fid") or "0")

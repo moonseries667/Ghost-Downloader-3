@@ -13,7 +13,7 @@ from app.models.task import Task, TaskError, TaskOptions, TaskStatus
 from quark_pack.client import QUARK_PC_UA, DriveEntry, QuarkClient
 from quark_pack.config import quarkConfig
 from quark_pack.pack import QuarkParser
-from quark_pack.task import QuarkTask, buildDriveTask
+from quark_pack.task import QuarkTask, buildDriveTask, cleanExpiredTempFolders
 from quark_pack.transfer import CHUNK_SIZE
 from tests.helpers import buildFileContent, buildRangeHandler, runStep, waitUntil
 from tests.quark_pack.conftest import buildQuarkClient, buildQuarkTestClient
@@ -69,6 +69,7 @@ async def test_share_parse_does_not_save_and_single_file_cleans_temp(quarkOrigin
     quarkOrigin.shareLists = {"0": [shareFile("file-b", "b.txt", len(content), "tok-b")]}
     root, _state = await serveBytes(startServer, {"saved-file-b": content})
     quarkOrigin.downloadRoot = root
+    cfg.set(quarkConfig.tempRetentionHours, 0)
     task = await parseShare(quarkOrigin, "https://pan.quark.cn/s/plain001", downloadFolder)
     assert not any(call["path"].endswith("/share/sharepage/save") for call in quarkOrigin.calls)
     assert task.name == "b.txt"
@@ -79,8 +80,12 @@ async def test_share_parse_does_not_save_and_single_file_cleans_temp(quarkOrigin
     assert (downloadFolder / "b.txt").read_bytes() == content
     assert quarkOrigin.deleteBodies == [{
         "action_type": 2,
-        "filelist": [f"fid-{task.taskId}"],
+        "filelist": [f"fid-{task.tempFolderName}"],
         "exclude_fids": [],
+    }]
+    assert quarkOrigin.recycleRemoveBodies == [{
+        "select_mode": 2,
+        "record_list": [f"rec-fid-{task.tempFolderName}"],
     }]
     assert task.tempFolderFid == ""
     assert task.files[0].savedFid == ""
@@ -115,7 +120,7 @@ async def test_share_run_writes_nested_files(quarkOrigin, startServer, downloadF
     assert all(item == "https://pan.quark.cn/" for item in state["referers"])
     assert all(COOKIE in item for item in state["cookies"])
     assert set(state["userAgents"]) == {QUARK_PC_UA}
-    assert task.tempFolderFid == ""
+    assert task.tempFolderFid == f"fid-{task.tempFolderName}"
 
 
 async def test_grouped_save_matches_name_and_size_when_listing_is_reversed(
@@ -272,7 +277,7 @@ async def test_save_pending_failure_marks_task_failed(
     savePending = task.savePending
 
     async def spy(client):
-        observed.append(task.taskId in QuarkTask.activeTempFolderNames)
+        observed.append(task.tempFolderName in QuarkTask.activeTempFolderNames)
         await savePending(client)
 
     monkeypatch.setattr(task, "savePending", spy)
@@ -284,7 +289,7 @@ async def test_save_pending_failure_marks_task_failed(
     assert task.lastError is not None
     assert "登录" in str(task.lastError)
     assert observed == [True]
-    assert task.taskId not in QuarkTask.activeTempFolderNames
+    assert task.tempFolderName not in QuarkTask.activeTempFolderNames
 
 
 async def test_drive_tree_downloads_nested_files_without_save_or_delete(
@@ -339,13 +344,14 @@ async def test_clean_temp_can_be_turned_off(quarkOrigin, startServer, downloadFo
     quarkOrigin.shareLists = {"0": [shareFile("file-b", "b.txt", len(content), "tok-b")]}
     root, _state = await serveBytes(startServer, {"saved-file-b": content})
     quarkOrigin.downloadRoot = root
-    cfg.set(quarkConfig.shouldCleanTempAfterDone, False)
+    cfg.set(quarkConfig.tempCleanMode, "keep")
+    cfg.set(quarkConfig.tempRetentionHours, 0)
     task = await parseShare(quarkOrigin, "https://pan.quark.cn/s/plain001", downloadFolder)
 
     await runStep(task.steps[0])
 
     assert quarkOrigin.deleteBodies == []
-    assert task.tempFolderFid == f"fid-{task.taskId}"
+    assert task.tempFolderFid == f"fid-{task.tempFolderName}"
     assert task.status == TaskStatus.COMPLETED
 
 
@@ -361,6 +367,7 @@ async def test_revive_resaves_the_newly_selected_file(quarkOrigin, startServer, 
         "saved-file-a": second,
     })
     quarkOrigin.downloadRoot = root
+    cfg.set(quarkConfig.tempRetentionHours, 0)
     task = await parseShare(quarkOrigin, "https://pan.quark.cn/s/plain001", downloadFolder)
     task.setSelection([0])
 
@@ -487,8 +494,12 @@ async def test_capacity_limit_skips_retry_and_cleans_empty_temp_folder(quarkOrig
     assert len(saveCalls) == 1
     assert quarkOrigin.deleteBodies == [{
         "action_type": 2,
-        "filelist": [f"fid-{task.taskId}"],
+        "filelist": [f"fid-{task.tempFolderName}"],
         "exclude_fids": [],
+    }]
+    assert quarkOrigin.recycleRemoveBodies == [{
+        "select_mode": 2,
+        "record_list": [f"rec-fid-{task.tempFolderName}"],
     }]
     assert task.tempFolderFid == ""
     assert task.files[0].savedFid == ""
@@ -512,6 +523,7 @@ async def test_partial_multi_folder_capacity_failure_resumes_only_remaining(
     })
     quarkOrigin.downloadRoot = root
     quarkOrigin.saveErrorByPdir = {"0": (400, {"code": 32003, "message": "capacity limit[{0}]"})}
+    cfg.set(quarkConfig.tempRetentionHours, 0)
     task = await parseShare(quarkOrigin, "https://pan.quark.cn/s/plain001", downloadFolder)
 
     with pytest.raises(TaskError, match="空间不足"):
@@ -519,7 +531,7 @@ async def test_partial_multi_folder_capacity_failure_resumes_only_remaining(
 
     assert [body["pdir_fid"] for body in quarkOrigin.saveBodies] == ["dir-1"]
     assert quarkOrigin.deleteBodies == []
-    assert task.tempFolderFid == f"fid-{task.taskId}"
+    assert task.tempFolderFid == f"fid-{task.tempFolderName}"
     assert task.files[0].savedFid == "saved-file-a"
     assert task.files[1].savedFid == ""
 
@@ -823,3 +835,123 @@ async def test_zero_byte_and_http_200_fallback(quarkOrigin, startServer, downloa
     assert (downloadFolder / "misc" / "empty.txt").read_bytes() == b""
     assert (downloadFolder / "misc" / "full.bin").read_bytes() == body
     assert task.status == TaskStatus.COMPLETED
+
+
+async def test_clean_temp_recycle_mode_keeps_recycle_entry(quarkOrigin, startServer, downloadFolder):
+    content = b"recycle-body" * 20
+    quarkOrigin.shareLists = {"0": [shareFile("file-b", "b.txt", len(content), "tok-b")]}
+    root, _state = await serveBytes(startServer, {"saved-file-b": content})
+    quarkOrigin.downloadRoot = root
+    cfg.set(quarkConfig.tempCleanMode, "recycle")
+    cfg.set(quarkConfig.tempRetentionHours, 0)
+    task = await parseShare(quarkOrigin, "https://pan.quark.cn/s/plain001", downloadFolder)
+
+    await runStep(task.steps[0])
+
+    assert quarkOrigin.deleteBodies == [{
+        "action_type": 2,
+        "filelist": [f"fid-{task.tempFolderName}"],
+        "exclude_fids": [],
+    }]
+    assert quarkOrigin.recycleRemoveBodies == []
+    assert task.tempFolderFid == ""
+
+
+async def test_retention_window_reuses_same_share_without_resave(quarkOrigin, startServer, downloadFolder):
+    first = b"first-part" * 40
+    second = b"second-part" * 35
+    quarkOrigin.shareLists = {"0": [
+        shareFile("file-b", "b.txt", len(first), "tok-b"),
+        shareFile("file-a", "a.txt", len(second), "tok-a"),
+    ]}
+    quarkOrigin.fallbackEntries = {
+        "file-b": {"fid": "saved-file-b", "file_name": "b.txt", "size": len(first), "dir": False},
+        "file-a": {"fid": "saved-file-a", "file_name": "a.txt", "size": len(second), "dir": False},
+    }
+    root, _state = await serveBytes(startServer, {
+        "saved-file-b": first,
+        "saved-file-a": second,
+    })
+    quarkOrigin.downloadRoot = root
+    cfg.set(quarkConfig.tempCleanMode, "purge")
+    cfg.set(quarkConfig.tempRetentionHours, 24)
+
+    task1 = await parseShare(quarkOrigin, "https://pan.quark.cn/s/plain001", downloadFolder)
+    task1.setSelection([0])
+    await runStep(task1.steps[0])
+
+    assert task1.status == TaskStatus.COMPLETED
+    assert quarkOrigin.deleteBodies == []
+    assert task1.tempFolderFid == "fid-s_plain001"
+
+    # 二次勾选补下：b.txt 直接复用，只转存 a.txt
+    quarkOrigin.saveBodies.clear()
+    task2 = await parseShare(quarkOrigin, "https://pan.quark.cn/s/plain001", downloadFolder / "second")
+    await runStep(task2.steps[0])
+    assert [fid for body in quarkOrigin.saveBodies for fid in body["fid_list"]] == ["file-a"]
+    assert (downloadFolder / "second" / "分享标题" / "b.txt").read_bytes() == first
+    assert (downloadFolder / "second" / "分享标题" / "a.txt").read_bytes() == second
+
+    # 窗口期内全量重下：0 次转存
+    quarkOrigin.saveBodies.clear()
+    task3 = await parseShare(quarkOrigin, "https://pan.quark.cn/s/plain001", downloadFolder / "third")
+    await runStep(task3.steps[0])
+    assert quarkOrigin.saveBodies == []
+    assert (downloadFolder / "third" / "分享标题" / "b.txt").read_bytes() == first
+    assert (downloadFolder / "third" / "分享标题" / "a.txt").read_bytes() == second
+
+
+async def test_clean_expired_temp_folders_respects_age_and_active_refs(quarkOrigin):
+    now = 1_700_100_000.0
+    quarkOrigin.drive["0"] = [{"fid": "tmp-root", "file_name": "_ghd_tmp", "size": 0, "dir": True}]
+    quarkOrigin.drive["tmp-root"] = [
+        {"fid": "exp-idle", "file_name": "s_expired1", "size": 0, "dir": True, "updated_at": int(now - 25 * 3600)},
+        {"fid": "exp-active", "file_name": "s_active01", "size": 0, "dir": True, "updated_at": int(now - 30 * 3600)},
+        {"fid": "fresh-idle", "file_name": "s_fresh001", "size": 0, "dir": True, "updated_at": int(now - 2 * 3600)},
+        {"fid": "no-ts", "file_name": "s_nots0001", "size": 0, "dir": True},
+    ]
+    client = bindClient(quarkOrigin)
+
+    QuarkTask.acquireTempFolder("s_active01")
+    try:
+        assert await cleanExpiredTempFolders(client, mode="keep", retentionHours=24, now=now) == []
+        assert await cleanExpiredTempFolders(client, mode="purge", retentionHours=0, now=now) == []
+        cleaned = await cleanExpiredTempFolders(client, mode="purge", retentionHours=24, now=now)
+    finally:
+        QuarkTask.releaseTempFolder("s_active01")
+
+    assert cleaned == ["exp-idle"]
+    assert quarkOrigin.deleteBodies == [{"action_type": 2, "filelist": ["exp-idle"], "exclude_fids": []}]
+    assert quarkOrigin.recycleRemoveBodies == [{"select_mode": 2, "record_list": ["rec-exp-idle"]}]
+
+
+async def test_concurrent_reference_counting_protects_shared_temp_folder(quarkOrigin, downloadFolder):
+    client = bindClient(quarkOrigin)
+    cfg.set(quarkConfig.tempCleanMode, "purge")
+    cfg.set(quarkConfig.tempRetentionHours, 0)
+    task1 = QuarkTask(
+        name="t1", url="https://pan.quark.cn/s/plain001", outputFolder=downloadFolder,
+        pwdId="plain001", tempFolderFid="fid-s_plain001",
+    )
+    task2 = QuarkTask(
+        name="t2", url="https://pan.quark.cn/s/plain001", outputFolder=downloadFolder,
+        pwdId="plain001", tempFolderFid="fid-s_plain001",
+    )
+    task1.setStatus(TaskStatus.COMPLETED)
+    task2.setStatus(TaskStatus.COMPLETED)
+
+    QuarkTask.acquireTempFolder(task1.tempFolderName)
+    QuarkTask.acquireTempFolder(task2.tempFolderName)
+    try:
+        await task1.cleanTemp(client)
+        assert quarkOrigin.deleteBodies == []
+        assert task1.tempFolderFid == "fid-s_plain001"
+    finally:
+        QuarkTask.releaseTempFolder(task1.tempFolderName)
+
+    try:
+        await task2.cleanTemp(client)
+        assert quarkOrigin.deleteBodies == [{"action_type": 2, "filelist": ["fid-s_plain001"], "exclude_fids": []}]
+        assert task2.tempFolderFid == ""
+    finally:
+        QuarkTask.releaseTempFolder(task2.tempFolderName)

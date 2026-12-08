@@ -8,7 +8,9 @@ from loguru import logger
 from app.config.cfg import cfg
 from app.models.task import TaskError
 from quark_pack.client import (
-    QUARK_PC_UA, SCAN_CONCURRENCY, QuarkClient, ShareEntry, mergeCookies, toDriveError,
+    QUARK_PC_UA, SCAN_CONCURRENCY, QuarkClient, RecycleEntry, ShareEntry,
+    isTempFolderName, mergeCookies, toDriveEntry, toDriveError, toEpochSeconds,
+    toRecycleEntry, toShareTempFolderName,
 )
 from quark_pack.config import quarkConfig
 from tests.quark_pack.conftest import buildQuarkClient, buildQuarkTestClient
@@ -589,3 +591,121 @@ async def test_deep_nested_share_and_drive_scan_avoids_deadlock_and_preserves_df
     driveTree = await asyncio.wait_for(client.fetchDriveTree(rootEntries), timeout=5)
     assert [relativePath for _entry, relativePath in driveTree] == expected
     assert maxActive <= SCAN_CONCURRENCY
+
+
+def test_temp_helpers_and_model_conversions():
+    assert toEpochSeconds(1700000000123) == 1700000000
+    assert toEpochSeconds(1700000000) == 1700000000
+    assert toEpochSeconds(0) == 0
+    assert toShareTempFolderName("abc12345", "fallback") == "s_abc12345"
+    assert toShareTempFolderName("", "fallback") == "fallback"
+    assert isTempFolderName("_ghd_tmp") is True
+    assert isTempFolderName("s_abc12345") is True
+    assert isTempFolderName("tsk_" + "a" * 32) is True
+    assert isTempFolderName("个人目录") is False
+
+    entry = toDriveEntry({
+        "fid": "f1", "file_name": "s_abc12345", "size": 0, "dir": True,
+        "l_updated_at": 1700000005000, "created_at": 1700000001,
+    })
+    assert entry.updatedAt == 1700000005
+
+    recDir = toRecycleEntry({"record_id": "r1", "fid": "f1", "file_name": "s_abc12345", "file_type": 0})
+    recFile = toRecycleEntry({"record_id": "r2", "fid": "f2", "file_name": "a.txt", "file_type": 1, "size": 99})
+    assert recDir == RecycleEntry("r1", "f1", "s_abc12345", True, 0)
+    assert recFile == RecycleEntry("r2", "f2", "a.txt", False, 99)
+
+
+async def test_purge_remote_deletes_only_matching_fids_with_early_stop_and_retry(quarkOrigin, monkeypatch):
+    monkeypatch.setattr("quark_pack.client.RECYCLE_POLL_DELAYS", (0.01, 0.02))
+    quarkOrigin.drive["0"] = [
+        {"fid": "tmp-1", "file_name": "s_share01", "size": 0, "dir": True},
+    ]
+    quarkOrigin.recycleEntries = [
+        {"record_id": "rec-user-1", "fid": "user-fid-1", "file_name": "个人照片", "dir": True, "size": 0},
+        {"record_id": "rec-user-2", "fid": "user-fid-2", "file_name": "个人文档.pdf", "dir": False, "size": 100},
+        {"record_id": "rec-user-3", "fid": "user-fid-3", "file_name": "s_not_target", "dir": True, "size": 0},
+    ]
+    quarkOrigin.recycleAppearAfter = 1
+    client = buildQuarkClient(quarkOrigin, pageSize=2, readCookie=lambda: RAW_COOKIE)
+
+    await client.purgeRemote(["tmp-1"])
+
+    assert quarkOrigin.deleteBodies == [{"action_type": 2, "filelist": ["tmp-1"], "exclude_fids": []}]
+    assert quarkOrigin.recycleRemoveBodies == [{"select_mode": 2, "record_list": ["rec-tmp-1"]}]
+    remainingFids = [item["fid"] for item in quarkOrigin.recycleEntries]
+    assert remainingFids == ["user-fid-1", "user-fid-2", "user-fid-3"]
+
+    quarkOrigin.calls.clear()
+    quarkOrigin.recycleEntries.insert(0, {"record_id": "rec-tmp-2", "fid": "tmp-2", "file_name": "s_share02", "dir": True})
+    quarkOrigin.drive["0"] = [{"fid": "tmp-2", "file_name": "s_share02", "size": 0, "dir": True}]
+    quarkOrigin.recycleAppearAfter = 0
+    await client.purgeRemote(["tmp-2"])
+    recycleListCalls = [c for c in quarkOrigin.calls if c["path"].endswith("/file/recycle/list")]
+    assert len(recycleListCalls) == 1
+
+
+async def test_clean_remote_temp_modes_and_fetch_temp_recycle_residues(quarkOrigin):
+    quarkOrigin.drive["0"] = [
+        {"fid": "f-recycle", "file_name": "s_rec001", "size": 0, "dir": True},
+        {"fid": "f-keep", "file_name": "s_keep01", "size": 0, "dir": True},
+    ]
+    quarkOrigin.recycleEntries = [
+        {"record_id": "r-temp", "fid": "f-temp", "file_name": "s_abc12345", "dir": True},
+        {"record_id": "r-user", "fid": "f-user", "file_name": "个人目录", "dir": True},
+        {"record_id": "r-file", "fid": "f-file", "file_name": "_ghd_tmp", "dir": False},
+    ]
+    client = buildQuarkClient(quarkOrigin, readCookie=lambda: RAW_COOKIE)
+
+    residues = await client.fetchTempRecycleResidues()
+    assert [r.recordId for r in residues] == ["r-temp"]
+
+    await client.cleanRemoteTemp(["f-keep"], "keep")
+    assert quarkOrigin.deleteBodies == []
+
+    await client.cleanRemoteTemp(["f-recycle"], "recycle")
+    assert quarkOrigin.deleteBodies == [{"action_type": 2, "filelist": ["f-recycle"], "exclude_fids": []}]
+    assert quarkOrigin.recycleRemoveBodies == []
+
+
+async def test_save_share_files_reuses_unique_matches_and_skips_ambiguous_names(quarkOrigin):
+    quarkOrigin.drive["0"] = [{"fid": "tmp-root", "file_name": "_ghd_tmp", "size": 0, "dir": True}]
+    quarkOrigin.drive["tmp-root"] = [{"fid": "folder-1", "file_name": "s_pwd001", "size": 0, "dir": True}]
+    quarkOrigin.drive["folder-1"] = [
+        {"fid": "old-a", "file_name": "a.txt", "size": 10, "dir": False},
+        {"fid": "old-b", "file_name": "b.txt", "size": 20, "dir": False},
+        {"fid": "old-dup-1", "file_name": "dup.txt", "size": 5, "dir": False},
+        {"fid": "old-dup-2", "file_name": "dup.txt", "size": 6, "dir": False},
+        {"fid": "old-diff-size", "file_name": "c.txt", "size": 999, "dir": False},
+    ]
+    quarkOrigin.mapSavedFids = True
+    client = buildQuarkClient(quarkOrigin, readCookie=lambda: RAW_COOKIE)
+
+    # 1) 全命中唯一 (name, size) -> 0 次转存
+    allMatch = [
+        ShareEntry("src-a", "a.txt", 10, False, "tok-a", "a.txt"),
+        ShareEntry("src-b", "b.txt", 20, False, "tok-b", "b.txt"),
+    ]
+    batches: list[dict[str, str]] = []
+    res1 = await client.saveShareFiles(
+        "pwd001", "stoken-1", allMatch, "s_pwd001",
+        onBatchSaved=batches.append, reuseExisting=True,
+    )
+    assert quarkOrigin.saveBodies == []
+    assert res1.savedFidBySource == {"src-a": "old-a", "src-b": "old-b"}
+    assert batches == [{"src-a": "old-a", "src-b": "old-b"}]
+
+    # 2) 同名多文件 / 远端重名 / 大小不匹配 -> 不误复用，仅转存未命中项
+    mixed = [
+        ShareEntry("src-a", "a.txt", 10, False, "tok-a", "a.txt"),
+        ShareEntry("src-dup", "dup.txt", 5, False, "tok-dup", "dup.txt"),
+        ShareEntry("src-c", "c.txt", 30, False, "tok-c", "c.txt"),
+        ShareEntry("src-same-1", "same.txt", 7, False, "tok-s1", "d1/same.txt", pdirFid="d1"),
+        ShareEntry("src-same-2", "same.txt", 7, False, "tok-s2", "d2/same.txt", pdirFid="d2"),
+    ]
+    res2 = await client.saveShareFiles("pwd001", "stoken-1", mixed, "s_pwd001", reuseExisting=True)
+    savedFids = [fid for body in quarkOrigin.saveBodies for fid in body["fid_list"]]
+    assert savedFids == ["src-dup", "src-c", "src-same-1", "src-same-2"]
+    assert res2.savedFidBySource["src-a"] == "old-a"
+    assert res2.savedFidBySource["src-dup"] == "saved-src-dup"
+    assert res2.savedFidBySource["src-c"] == "saved-src-c"

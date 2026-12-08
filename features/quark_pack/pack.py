@@ -8,7 +8,9 @@ from app.models.task import Task, TaskError, TaskOptions
 from .account import QuarkAccount
 from .config import quarkConfig
 from .parse import extractShareEntries, parseShareUrl, toCanonicalShareUrl
-from .task import QuarkFile, QuarkTask, commonFolderPrefix, stripPathPrefix
+from .task import (
+    QuarkFile, QuarkTask, cleanExpiredTempFolders, commonFolderPrefix, stripPathPrefix,
+)
 
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QWidget
@@ -115,3 +117,8 @@ class QuarkPack(FeaturePack):
     async def activate(self) -> None:
         if self.account.isLoggedIn:
             self.account.fetchAccountInfo()
+            if (
+                str(quarkConfig.tempCleanMode.value or "purge") != "keep"
+                and int(quarkConfig.tempRetentionHours.value) > 0
+            ):
+                self._services.coroutineRunner.submit(cleanExpiredTempFolders(self.client))
