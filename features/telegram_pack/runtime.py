@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 from loguru import logger
 
@@ -344,6 +345,9 @@ tdlRuntime = TdlRuntime()
 
 class TdlRunner:
     stopTimeout = 3.0
+    probeTimeout = 30.0
+    listChatsTimeout = 45.0
+    exportTimeout = 180.0
 
     def __init__(
         self,
@@ -392,17 +396,29 @@ class TdlRunner:
         return args
 
     async def stopProcess(self, process) -> None:
-        # 进程可能已自行退出，Windows 上 terminate()/kill() 会抛 ProcessLookupError
-        with suppress(ProcessLookupError):
+        # 进程可能已自行退出，Windows 上 terminate()/kill() 会抛 ProcessLookupError 或 OSError
+        with suppress(ProcessLookupError, OSError):
             process.terminate()
         try:
             await asyncio.wait_for(process.wait(), self.stopTimeout)
-        except TimeoutError:
-            with suppress(ProcessLookupError):
+        except asyncio.CancelledError:
+            with suppress(ProcessLookupError, OSError):
                 process.kill()
-            await process.wait()
+            raise
+        except TimeoutError:
+            with suppress(ProcessLookupError, OSError):
+                process.kill()
+            try:
+                await asyncio.wait_for(process.wait(), self.stopTimeout)
+            except TimeoutError:
+                logger.warning("tdl 进程在强制终止后仍未退出，放弃等待")
 
-    async def _execCommand(self, args: list[str], onLine: Callable[[str], None] | None = None) -> str:
+    async def _execCommand(
+        self,
+        args: list[str],
+        onLine: Callable[[str], None] | None = None,
+        timeout: float | None = None,
+    ) -> str:
         logger.debug("运行 tdl：{}", " ".join(toSafeArgs(args)))
         execFn = self._subprocessExec if self._subprocessExec is not None else asyncio.create_subprocess_exec
         process = await execFn(
@@ -412,9 +428,19 @@ class TdlRunner:
             stderr=asyncio.subprocess.STDOUT,
         )
         lines: list[str] = []
-        try:
-            lines = await readStreamLines(process.stdout, onLine)
+
+        async def collectOutput() -> list[str]:
+            collected = await readStreamLines(process.stdout, onLine)
             await process.wait()
+            return collected
+
+        try:
+            if timeout is not None:
+                lines = await asyncio.wait_for(collectOutput(), timeout=timeout)
+            else:
+                lines = await collectOutput()
+        except TimeoutError as error:
+            raise TaskError("tdl 执行超时") from error
         finally:
             if process.returncode is None:
                 await self.stopProcess(process)
@@ -426,10 +452,15 @@ class TdlRunner:
             )
         return "\n".join(lines)
 
-    async def runCommand(self, args: list[str], onLine: Callable[[str], None] | None = None) -> str:
+    async def runCommand(
+        self,
+        args: list[str],
+        onLine: Callable[[str], None] | None = None,
+        timeout: float | None = None,
+    ) -> str:
         async with self._lock:
             self.storageDir.mkdir(parents=True, exist_ok=True)
-            return await self._execCommand(args, onLine)
+            return await self._execCommand(args, onLine, timeout=timeout)
 
     async def _acquireSlot(self) -> int:
         async with self._slotCondition:
@@ -462,7 +493,7 @@ class TdlRunner:
     async def probeAuth(self) -> bool:
         args = self.buildBaseArgs() + ["chat", "ls", "-o", "json"]
         try:
-            output = await self.runCommand(args)
+            output = await self.runCommand(args, timeout=self.probeTimeout)
             parseJsonArray(output)
         except TaskError:
             return False
@@ -615,7 +646,10 @@ class TdlRunner:
         await self.runCommand(self.buildBaseArgs() + ["login", "-T", "qr"], onLine=onLine)
 
     async def listChats(self) -> list[TelegramChat]:
-        output = await self.runCommand(self.buildBaseArgs() + ["chat", "ls", "-o", "json"])
+        output = await self.runCommand(
+            self.buildBaseArgs() + ["chat", "ls", "-o", "json"],
+            timeout=self.listChatsTimeout,
+        )
         chats: list[TelegramChat] = []
         for item in parseJsonArray(output):
             if not isinstance(item, dict):
@@ -668,7 +702,7 @@ class TdlRunner:
         args.extend(["-o", str(path)])
 
         try:
-            await self.runCommand(args)
+            await self.runCommand(args, timeout=self.exportTimeout)
             if not path.exists():
                 return {"id": chatId, "messages": []}
             raw = path.read_text(encoding="utf-8").strip()
@@ -696,11 +730,22 @@ class TdlRunner:
         self,
         spec: TdlDownloadSpec,
         onProgress: Callable[[TdlProgress], None] | None = None,
+        onStarted: Callable[[], None] | None = None,
     ) -> None:
         slot = await self._acquireSlot()
+        fallbackDir: Path | None = None
         try:
             workerStorageDir = self.storageDir / "workers" / f"slot-{slot}"
-            await self._syncWorkerStorage(workerStorageDir)
+            try:
+                await self._syncWorkerStorage(workerStorageDir)
+            except OSError as error:
+                fallbackDir = self.storageDir / "workers" / f"slot-{slot}-{uuid4().hex[:8]}"
+                logger.warning(
+                    "同步 worker 槽位 {} 存储失败（{}），回退到临时目录 {}",
+                    slot, error, fallbackDir.name,
+                )
+                workerStorageDir = fallbackDir
+                await self._syncWorkerStorage(workerStorageDir)
             args = self.buildBaseArgs(storageDir=workerStorageDir) + ["dl"]
             if spec.exportFile is not None:
                 args.extend(["-f", str(spec.exportFile)])
@@ -735,8 +780,13 @@ class TdlRunner:
                 if progress is not None:
                     onProgress(progress)
 
+            if onStarted is not None:
+                onStarted()
             await self._execCommand(args, onLine=onLine)
         finally:
+            if fallbackDir is not None:
+                with suppress(OSError):
+                    shutil.rmtree(fallbackDir)
             await self._releaseSlot(slot)
 
 

@@ -74,7 +74,9 @@ class FakeTdlRunner:
             raise self.error
         return self.payload
 
-    async def download(self, spec, onProgress=None) -> None:
+    async def download(self, spec, onProgress=None, onStarted=None) -> None:
+        if onStarted is not None:
+            onStarted()
         return None
 
 
@@ -336,7 +338,9 @@ async def test_pack_inbox_workflow_and_completion_hook(config, downloadFolder, m
     assert pack.inbox.bundleByKey(key).status == "queued"
 
     # 模拟下载完成触发钩子回写收件箱状态
-    async def fakeDownload(spec, onProgress=None):
+    async def fakeDownload(spec, onProgress=None, onStarted=None):
+        if onStarted is not None:
+            onStarted()
         (spec.outputFolder / "10_a.mp4").write_bytes(b"a" * 100)
         (spec.outputFolder / "11_b.mp4").write_bytes(b"b" * 200)
 
@@ -445,7 +449,9 @@ async def test_pack_sync_reconcile_older_probe_and_subset_writeback(config, down
     assert [file.messageId for file in subTask.files] == [100]
     assert [file.status for file in pack.inbox.bundleByKey(key).files] == ["queued", "new"]
 
-    async def fakeDownloadOne(spec, onProgress=None):
+    async def fakeDownloadOne(spec, onProgress=None, onStarted=None):
+        if onStarted is not None:
+            onStarted()
         (spec.outputFolder / "100_a.mp4").write_bytes(b"a" * 100)
 
     subTask.runner = SimpleNamespace(download=fakeDownloadOne)
@@ -531,7 +537,9 @@ async def test_pack_partial_failure_writeback_and_preserves_completed_or_skipped
     assert [file.status for file in pack.inbox.bundleByKey(key).files] == ["queued", "queued", "skipped"]
 
     # 模拟 10 完成、11 失败（且同时验证不覆盖 skipped 项）
-    async def partialDownload(spec, onProgress=None):
+    async def partialDownload(spec, onProgress=None, onStarted=None):
+        if onStarted is not None:
+            onStarted()
         if len(spec.exportFile.read_text(encoding="utf-8")) > 0 and not (spec.outputFolder / "10_a.mp4").exists():
             (spec.outputFolder / "10_a.mp4").write_bytes(b"a" * 100)
         raise TaskError("模拟部分文件失败")

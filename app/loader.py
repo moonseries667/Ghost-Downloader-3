@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -12,6 +13,40 @@ from app.models.pack import PackManifest
 
 if TYPE_CHECKING:
     from app.models.pack import FeaturePack, PackServices
+
+IGNORED_PACK_SUFFIXES = (".pyc", ".pyo")
+
+
+def collectPackFiles(root: Path) -> dict[str, Path]:
+    files: dict[str, Path] = {}
+    if not root.is_dir():
+        return files
+    for currentDir, dirNames, fileNames in os.walk(root):
+        dirNames[:] = [d for d in dirNames if d != "__pycache__" and not d.startswith(".")]
+        currentPath = Path(currentDir)
+        for name in fileNames:
+            if name.startswith(".") or name.lower().endswith(IGNORED_PACK_SUFFIXES):
+                continue
+            filePath = currentPath / name
+            files[filePath.relative_to(root).as_posix()] = filePath
+    return files
+
+
+def isSamePackTree(seedDir: Path, targetDir: Path) -> bool:
+    seedFiles = collectPackFiles(seedDir)
+    targetFiles = collectPackFiles(targetDir)
+    if seedFiles.keys() != targetFiles.keys():
+        return False
+    for relPath, seedFile in seedFiles.items():
+        targetFile = targetFiles[relPath]
+        try:
+            if seedFile.stat().st_size != targetFile.stat().st_size:
+                return False
+            if seedFile.read_bytes() != targetFile.read_bytes():
+                return False
+        except OSError:
+            return False
+    return True
 
 
 def seedPacks(seedDir: Path, targetDir: Path) -> None:
@@ -32,7 +67,11 @@ def seedPacks(seedDir: Path, targetDir: Path) -> None:
         userManifest = PackManifest.fromDir(target) if target.exists() else None
 
         if userManifest is not None and userManifest.version:
-            if parseVersion(userManifest.version) >= parseVersion(seedManifest.version):
+            userVersion = parseVersion(userManifest.version)
+            seedVersion = parseVersion(seedManifest.version)
+            if userVersion > seedVersion:
+                continue
+            if userVersion == seedVersion and isSamePackTree(packDir, target):
                 continue
 
         if target.exists():

@@ -1080,3 +1080,109 @@ async def test_acquire_slot_enforces_limit_across_shrink_and_wakeups(tmp_path):
     processes[3].finish(0)
     await asyncio.wait_for(asyncio.gather(tasks[2], tasks[3]), timeout=1.0)
     assert runner.isBusy is False
+
+
+async def test_stop_process_kills_on_cancel_and_bounds_kill_wait(tmp_path, monkeypatch):
+    runner = buildRunner(tmp_path, FakeExec())
+    runner.stopTimeout = 0.05
+
+    hanging = FakeProcess(lines=[], isHanging=True, stopsOnTerminate=False)
+    stopTask = asyncio.create_task(runner.stopProcess(hanging))
+    await asyncio.sleep(0.01)
+    stopTask.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopTask
+    assert hanging.terminated is True
+    assert hanging.killed is True
+
+    class UnkillableProcess(FakeProcess):
+        def kill(self):
+            self.killed = True
+
+    unkillable = UnkillableProcess(lines=[], isHanging=True, stopsOnTerminate=False)
+    runner.stopTimeout = 0.01
+    warnings: list[str] = []
+    sinkId = logger.add(lambda msg: warnings.append(str(msg)), level="WARNING")
+    try:
+        await asyncio.wait_for(runner.stopProcess(unkillable), timeout=0.5)
+    finally:
+        logger.remove(sinkId)
+
+    assert unkillable.terminated is True
+    assert unkillable.killed is True
+    assert any("强制终止" in message for message in warnings)
+
+
+async def test_download_fallbacks_when_slot_sync_fails_and_invokes_on_started(tmp_path, monkeypatch):
+    nsDir = tmp_path / "data" / "test"
+    nsDir.mkdir(parents=True)
+    (nsDir / "session.db").write_bytes(b"bolt-data")
+
+    events: list[str] = []
+
+    def respond(_argv):
+        events.append("exec")
+        return FakeProcess(lines=["100.0% 1.0 MB/s"])
+
+    exec = FakeExec(respond)
+    runner = buildRunner(tmp_path, exec)
+
+    origCopy = runtimeModule.copyStorageNamespace
+
+    def flakyCopy(source: Path, target: Path) -> None:
+        if target.parent.name == "slot-0":
+            raise OSError("locked by zombie tdl")
+        origCopy(source, target)
+
+    monkeypatch.setattr(runtimeModule, "copyStorageNamespace", flakyCopy)
+
+    await runner.download(
+        TdlDownloadSpec(outputFolder=tmp_path / "out", exportFile=tmp_path / "e.json"),
+        onStarted=lambda: events.append("started"),
+    )
+
+    assert events == ["started", "exec"]
+    storageArg = valueAfter(exec.calls[0], "--storage")
+    assert "workers/slot-0-" in storageArg or "workers\\slot-0-" in storageArg
+    workersDir = tmp_path / "data" / "workers"
+    assert not list(workersDir.glob("slot-0-*"))
+    assert runner.isBusy is False
+
+
+async def test_control_commands_timeout_stops_process_and_releases_lock(tmp_path):
+    assert (TdlRunner.probeTimeout, TdlRunner.listChatsTimeout, TdlRunner.exportTimeout) == (
+        30.0, 45.0, 180.0,
+    )
+
+    processes: list[FakeProcess] = []
+
+    def respond(argv):
+        if "ls" in argv or "export" in argv:
+            proc = FakeProcess(lines=[], isHanging=True, stopsOnTerminate=False)
+            processes.append(proc)
+            return proc
+        return FakeProcess(lines=["ok"])
+
+    exec = FakeExec(respond)
+    runner = buildRunner(tmp_path, exec)
+    runner.stopTimeout = 0.01
+    runner.probeTimeout = 0.02
+    runner.listChatsTimeout = 0.02
+    runner.exportTimeout = 0.02
+
+    with pytest.raises(TaskError, match="超时"):
+        await runner.listChats()
+    assert processes[-1].killed is True
+    assert runner.isBusy is False
+
+    assert await runner.probeAuth() is False
+    assert processes[-1].killed is True
+    assert runner.isBusy is False
+
+    with pytest.raises(TaskError, match="超时"):
+        await runner.exportMessages("42")
+    assert processes[-1].killed is True
+    assert runner.isBusy is False
+
+    exec.respond = lambda _argv: FakeProcess(lines=[json.dumps(DEFAULT_CHATS)])
+    assert [c.chatId for c in await runner.listChats()] == ["111", "222"]

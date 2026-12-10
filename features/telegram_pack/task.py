@@ -400,19 +400,32 @@ async def runDownloadAttempt(
     state.lastActivityAt = loop.time()
     state.hasStdoutProgress = False
     state.attemptAdvanced = False
+    started = False
+
+    def markStarted() -> None:
+        nonlocal started
+        started = True
+        state.lastActivityAt = loop.time()
+
     downloadTask = asyncio.create_task(
         runner.download(
             spec,
             onProgress=lambda progress: updateProgressFromLine(
                 step, targetFiles, progress, state, loop.time(),
             ),
+            onStarted=markStarted,
         )
     )
     checkInterval = min(0.2, max(0.01, step.stallTimeout / 4)) if step.stallTimeout > 0 else 0.2
     try:
         while not downloadTask.done():
             await asyncio.wait({downloadTask}, timeout=checkInterval)
-            if not downloadTask.done() and step.stallTimeout > 0 and (loop.time() - state.lastActivityAt) >= step.stallTimeout:
+            if (
+                not downloadTask.done()
+                and started
+                and step.stallTimeout > 0
+                and (loop.time() - state.lastActivityAt) >= step.stallTimeout
+            ):
                 downloadTask.cancel()
                 with suppress(asyncio.CancelledError):
                     await downloadTask

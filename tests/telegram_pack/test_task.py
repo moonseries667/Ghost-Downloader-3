@@ -11,7 +11,7 @@ from telegram_pack.config import telegramConfig
 from telegram_pack.inbox import InboxBundle
 from telegram_pack.parse import groupExportedMessages, toBundleDisplayName, toMessageRange
 from telegram_pack.runtime import DOWNLOAD_TEMPLATE, TdlDownloadSpec, TdlProgress
-from telegram_pack.task import TelegramTask, buildBundleTask, syncStagingFiles, toMediaBundle
+from telegram_pack.task import StallError, TelegramTask, buildBundleTask, syncStagingFiles, toMediaBundle
 
 
 def fileMessage(messageId: int, fileName: str, *, size: int = 100, groupedId=None, text: str = "") -> dict:
@@ -62,12 +62,14 @@ class FakeTdlRunner:
     def isBusy(self) -> bool:
         return self._isBusy
 
-    async def download(self, spec: TdlDownloadSpec, onProgress=None) -> None:
+    async def download(self, spec: TdlDownloadSpec, onProgress=None, onStarted=None) -> None:
         self.specs.append(spec)
         if spec.exportFile is not None and spec.exportFile.exists():
             self.exportPayloads.append(json.loads(spec.exportFile.read_text(encoding="utf-8")))
         self._isBusy = True
         try:
+            if onStarted is not None:
+                onStarted()
             if self.onDownload is not None:
                 await self.onDownload(spec, onProgress)
             else:
@@ -709,3 +711,45 @@ async def test_step_hot_reloads_config_unless_overridden_by_set_options(download
     assert spec.poolSize == 14
     assert spec.limit == 4
     assert spec.useTakeout is True
+
+
+async def test_run_download_attempt_ignores_stall_timeout_before_on_started(tmp_path):
+    folder = tmp_path / "Downloads"
+    folder.mkdir()
+    bundle = mediaBundle([fileMessage(10, "clip.mp4", size=5)])
+
+    class QueuedRunner:
+        def __init__(self, *, stallAfterStart: bool) -> None:
+            self.stallAfterStart = stallAfterStart
+
+        async def download(self, spec: TdlDownloadSpec, onProgress=None, onStarted=None) -> None:
+            # 模拟等待 slot 或 _syncWorkerStorage 锁耗时超过 stallTimeout
+            await asyncio.sleep(0.06)
+            if onStarted is not None:
+                onStarted()
+            if self.stallAfterStart:
+                await asyncio.Event().wait()
+            (spec.outputFolder / "10_clip.mp4").write_bytes(b"hello")
+
+    runner = QueuedRunner(stallAfterStart=False)
+    task = buildBundleTask(bundle, folder, chatId="c1", runner=runner)
+    step = task.steps[0]
+    step.stallTimeout = 0.03
+    step.maxStallRetries = 0
+    step.sampleInterval = 0.01
+
+    task.setStatus(TaskStatus.RUNNING)
+    await task.run([].append, noSpeedLimit)
+    assert task.status == TaskStatus.COMPLETED
+    assert (folder / task.name).read_bytes() == b"hello"
+
+    stallingRunner = QueuedRunner(stallAfterStart=True)
+    stallingTask = buildBundleTask(bundle, folder, chatId="c1", runner=stallingRunner)
+    stallingStep = stallingTask.steps[0]
+    stallingStep.stallTimeout = 0.03
+    stallingStep.maxStallRetries = 0
+    stallingStep.sampleInterval = 0.01
+
+    stallingTask.setStatus(TaskStatus.RUNNING)
+    with pytest.raises(StallError):
+        await stallingTask.run([].append, noSpeedLimit)
