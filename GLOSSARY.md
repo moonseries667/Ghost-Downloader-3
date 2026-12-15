@@ -13,7 +13,7 @@
 _Avoid_: download、job；Name 不叫 title 或 filename；Output Folder 不叫 directory
 
 **Saved Tasks**:
-应用启动时从上次运行加载的 Task Record。
+应用启动时从上次运行加载的 Task Record。退出时处于 WAITING 或 RUNNING 且可暂停的 Task 在启动时自动继续；PAUSED 和 FAILED 的保持原状。
 
 **Task Files**:
 一个 Task 产生的下载文件和分片临时文件。
@@ -64,7 +64,7 @@ Missing 的 Task 仍是 COMPLETED，用户可以移除它，也可以开启自�
 _Avoid_: 已删除、文件不存在
 
 **Pausable**:
-Task 的可暂停性，派生属性。取决于当前运行 Step 是否支持断点恢复。
+Task 的可暂停性，派生属性。取决于当前运行 Step 是否支持断点恢复。一旦在 Task Run 中证实支持断点恢复，中途传输异常不降级为不可暂停，也不清空已有进度。
 不可暂停的 Task Run 中断（退出、崩溃、断网）后 Task 为 FAILED，不会自动重来；重试从头开始。M3U8 直播除外：中断即录制结束，Task 为 COMPLETED。
 
 **Finish**:
@@ -72,7 +72,7 @@ Task 的可暂停性，派生属性。取决于当前运行 Step 是否支持断
 _Avoid_: stop（指停止执行，不含转为完成）
 
 **Checksum**:
-用户为已完成成品按选定算法算出的校验值。每种算法各存一份，随 Task Record 持久化，重新下载时清空。
+用户为已完成的单文件成品按选定算法算出的校验值。每种算法各存一份，随 Task Record 持久化，重新下载或成品路径变化时清空。
 计算 Checksum 不是 Task Run，不改变 Task 状态。
 _Avoid_: hash、digest、哈希值
 
@@ -177,7 +177,7 @@ _Avoid_: worker、thread、chunk
 ### 用户告知
 
 **Notice**:
-一次性的、需要告知用户的事件。发出即完成，不可撤回也不需要消解。经由 Popup 或系统通知送达，用户在设置里二选一，也可以关闭。需要用户处理、或错过就无从查起的 Notice 不自动消失，其余的到时自动消失。
+一次性的、需要告知用户的事件。发出即完成，不可撤回也不需要消解。视觉送达经由 Popup 或系统通知，用户在设置里二选一，也可以关闭；下载完成的提示音独立开关，关闭视觉送达时仍可单独播放。需要用户处理、或错过就无从查起的 Notice 不自动消失，其余的到时自动消失。
 _Avoid_: message、alert、event
 
 **Popup**:
@@ -245,7 +245,7 @@ _Avoid_: 运行时目录、安装路径
 浏览器扩展的协议适配器：接收扩展消息，翻译为 Task Service 动词，返回结果。
 
 **Aria2 RPC Service**:
-aria2 JSON-RPC 的最小兼容协议适配器，只为接收网页和脚本投递的任务。行为以 aria2 原始实现为准。
+aria2 JSON-RPC 的最小兼容协议适配器，只接收网页和脚本投递的任务并提供必要的只读握手，不提供任务查询与控制。行为以 aria2 原始实现为准。
 _Avoid_: aria2 服务（Ghost 不运行 aria2）；监听端口的是它的 Port Listener
 
 **Port Listener**:
@@ -258,6 +258,9 @@ _Avoid_: 用绑定端口或任务句柄推断是否在监听
 
 **Clipboard Listener**:
 剪贴板监听器。监控剪贴板变化，把其中符合 Passive Capture 的链接通知出去。
+
+**Notifier**:
+桌面端用户告知的统一入口。负责按用户设置派发 Notice、跟踪新建任务的 Task Popup 并在结束时原地替换为结果提示，以及在主窗口不在屏幕上时以 Popup 承载 Request。
 
 **Category**:
 下载分类和目标目录规则。将文件扩展名匹配到分类并解析下载目录。

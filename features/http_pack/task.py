@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import errno
 import os
-import re
 import sys
 from asyncio import TaskGroup, CancelledError
 from collections.abc import Awaitable, Callable
@@ -11,61 +10,23 @@ from contextlib import suppress
 from dataclasses import field, dataclass
 from pathlib import Path
 from struct import unpack, pack
-from urllib.parse import urlparse
 
 from loguru import logger
 from wreq import HeaderMap
 
 from app.client import buildClient, toEmulation
 from app.config.cfg import cfg
-from app.models.task import (
-    SpecialFileSize, Task, TaskError, TaskStatus, TaskStep, WEB_PAGE_SUFFIXES,
-)
-from app.platform.sysio import ftruncate, pwrite
+from app.models.task import SpecialFileSize, Task, TaskError, TaskStatus, TaskStep, WEB_PAGE_SUFFIXES
+from app.platform.file_writer import FileWriter
 
 STREAM_READ_TIMEOUT = 30
+MAX_BAD_RANGE_RESPONSES = 3
 PERMANENT_STATUS = frozenset({400, 401, 403, 404, 405, 410, 451})
 FATAL_IO_ERRNO = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EIO})
 HTML_CONTENT_TYPES = frozenset({"text/html", "application/xhtml+xml"})
 HTML_SUFFIXES = frozenset({".html", ".htm", ".xhtml"})
 WEB_DOCUMENT_SUFFIXES = HTML_SUFFIXES | {".mhtml"} | WEB_PAGE_SUFFIXES
-HTML_RESPONSE_ERROR = "服务器返回了网页内容而非目标文件，可能需要登录、验证或链接已失效"
-X_GENERIC_TITLES = frozenset({
-    "主页 x", "home x",
-    "探索 x", "explore x",
-    "书签 x", "bookmarks x",
-    "通知 x", "notifications x",
-    "消息 x", "messages x",
-    "搜索 x", "search x",
-    "为你推荐 x", "for you x",
-    "正在关注 x", "following x",
-    "x", "twitter",
-})
-X_VIDEO_PATH_PATTERN = re.compile(r"/(?:amplify_video|ext_tw_video)/([^/]+)")
-X_GIF_PATH_PATTERN = re.compile(r"/tweet_video/([^/]+)")
-
-
-def resolveXMediaName(name: str, url: str) -> str:
-    ext = Path(name).suffix
-    stem = name[:-len(ext)] if ext else name
-    normalized = re.sub(r"^\(\d+\)\s*", "", stem.strip())
-    normalized = re.sub(r"[/_\s]+", " ", normalized).strip().lower()
-    if normalized not in X_GENERIC_TITLES:
-        return name
-
-    parsed = urlparse(url)
-    host = (parsed.hostname or "").lower()
-    if host != "twimg.com" and not host.endswith(".twimg.com"):
-        return name
-
-    if match := X_VIDEO_PATH_PATTERN.search(parsed.path):
-        return f"X_video_{match.group(1)}{ext}"
-    if match := X_GIF_PATH_PATTERN.search(parsed.path):
-        mediaId = Path(match.group(1)).stem or match.group(1)
-        return f"X_gif_{mediaId}{ext}"
-    lastSegment = parsed.path.rstrip("/").rsplit("/", 1)[-1]
-    mediaId = Path(lastSegment).stem or lastSegment
-    return f"X_media_{mediaId}{ext}" if mediaId else name
+HTML_RESPONSE_ERROR = "服务器返回了网页内容而非目标文件，可能需要登录、通过站点验证（建议使用浏览器扩展接管下载）或链接已失效"
 
 
 def isHtmlResponse(contentType: str, contentDisposition: str) -> bool:
@@ -130,13 +91,6 @@ class HttpSubworker:
 class HttpTask(Task):
     packId: str = "http"
     canEdit = True
-
-    def __post_init__(self) -> None:
-        self.name = resolveXMediaName(self.name, self.url)
-        super().__post_init__()
-
-    def setName(self, name: str) -> None:
-        super().setName(resolveXMediaName(name, self.url))
 
     def relink(self, newTask: Task) -> None:
         if newTask.packId not in {"http", "github", "zip", "ffmpeg"}:
@@ -297,7 +251,7 @@ class HttpTaskStep(TaskStep):
         if slowest.end - slowest.position + 1 < cfg.maxReassignSize.value * 1024:
             return
         for newSw in self._splitSlowest():
-            self._taskGroup.create_task(self._runSubworker(newSw, self._fd))
+            self._taskGroup.create_task(self._runSubworker(newSw, self._writer))
 
     def _autoSpeedUp(self) -> None:
         if self.isAccelerated or not cfg.autoSpeedUp.value:
@@ -341,18 +295,19 @@ class HttpTaskStep(TaskStep):
                 logger.info("继续自动加速，subworker 增加比: {:.2%}, 速度提升比: {:.2%}",
                             workerRatio, speedRatio)
 
-    async def _supervise(self) -> None:
+    async def _supervise(self, writer: FileWriter) -> None:
         recordFile = None
         if self.canUseRangeRequests:
-            recordFile = open(self.recordPath, "wb")
+            recordFile = open(self.recordPath, "r+b" if self.recordPath.exists() else "wb")
         try:
             self.receivedBytes = sum(sw.receivedBytes for sw in self.subworkers)
             while True:
-                if recordFile is not None:
+                if recordFile is not None and self.canUseRangeRequests:
                     data = tuple(
                         val for sw in self.subworkers
                         for val in (sw.start, sw.position, sw.end)
                     )
+                    await writer.flush()
                     recordFile.seek(0)
                     recordFile.write(pack("<" + "Q" * len(data), *data))
                     recordFile.flush()
@@ -371,16 +326,26 @@ class HttpTaskStep(TaskStep):
         except CancelledError:
             pass
         finally:
+            self.receivedBytes = sum(sw.receivedBytes for sw in self.subworkers)
+            if self.fileSize > 0:
+                self.progress = (self.receivedBytes / self.fileSize) * 100
             if recordFile is not None:
                 recordFile.close()
 
-    async def _runSubworker(self, subworker: HttpSubworker, fd: int) -> None:
-        if subworker.end == SpecialFileSize.UNKNOWN:
+    async def _runSubworker(self, subworker: HttpSubworker, writer: FileWriter) -> None:
+        if self.canUseRangeRequests and self.fileSize == SpecialFileSize.UNKNOWN:
+            badRangeCount = 0
             while True:
-                client = buildClient(emulation=self._emulation, userAgent=self.userAgent or None, readTimeout=STREAM_READ_TIMEOUT)
+                client = buildClient(
+                    emulation=self._emulation,
+                    headers=self.headers or None,
+                    userAgent=self.userAgent or None,
+                    sourceUserAgent=self._sourceUa,
+                    readTimeout=STREAM_READ_TIMEOUT,
+                )
                 try:
                     httpPos = self.httpByteOffset + subworker.position
-                    headers = {**self._effectiveHeaders, "range": f"bytes={httpPos}-", "accept-encoding": "identity"}
+                    headers = {"range": f"bytes={httpPos}-", "accept-encoding": "identity"}
                     response = await client.get(self._effectiveUrl, headers=headers)
                     try:
                         status = response.status.as_int()
@@ -389,14 +354,20 @@ class HttpTaskStep(TaskStep):
                         if status in {200, 206} and isUnexpectedHtml(response, self.outputPath):
                             raise TaskError(HTML_RESPONSE_ERROR)
                         if status == 200:
-                            raise RangeNotSupportedError()
+                            if not subworker.receivedBytes:
+                                raise RangeNotSupportedError()
+                            badRangeCount += 1
+                            if badRangeCount >= MAX_BAD_RANGE_RESPONSES:
+                                raise TaskError("服务器返回了异常的范围响应")
+                            raise Exception("范围请求返回异常响应，状态码：200")
                         if status != 206:
                             raise Exception(f"服务器拒绝了范围请求，状态码：{status}")
+                        badRangeCount = 0
                         async for chunk in response.stream():
                             # 服务器发送 HTTP trailer 时，wreq 在流末尾以 HeaderMap 交出
                             if isinstance(chunk, HeaderMap) or not chunk:
                                 continue
-                            pwrite(fd, chunk, subworker.position)
+                            await writer.write(subworker.position, chunk)
                             subworker.receivedBytes += len(chunk)
                             self._reportSpeed(len(chunk))
                             await self._waitForSpeedLimit()
@@ -415,15 +386,17 @@ class HttpTaskStep(TaskStep):
                 finally:
                     client.close()
 
-        elif subworker.end == SpecialFileSize.NOT_SUPPORTED:
+        elif not self.canUseRangeRequests:
             while True:
-                client = buildClient(emulation=self._emulation, userAgent=self.userAgent or None, readTimeout=STREAM_READ_TIMEOUT)
+                client = buildClient(
+                    emulation=self._emulation,
+                    headers=self.headers or None,
+                    userAgent=self.userAgent or None,
+                    sourceUserAgent=self._sourceUa,
+                    readTimeout=STREAM_READ_TIMEOUT,
+                )
                 try:
-                    ftruncate(fd, 0)
-                    subworker.receivedBytes = 0
-                    headers = {**self._effectiveHeaders, "accept-encoding": "identity"}
-                    response = await client.get(self._effectiveUrl, headers=headers)
-                    expectedLength: int | None = None
+                    response = await client.get(self._effectiveUrl)
                     try:
                         status = response.status.as_int()
                         if status in PERMANENT_STATUS or response.headers.contains_key("cf-mitigated"):
@@ -432,16 +405,12 @@ class HttpTaskStep(TaskStep):
                             raise TaskError(HTML_RESPONSE_ERROR)
                         if status != 200:
                             raise Exception(f"服务器返回了异常状态码：{status}")
-                        length = bytes(response.headers.get("content-length") or b"").strip()
-                        if length.isdigit():
-                            expectedLength = int(length)
-                            self.fileSize = expectedLength
-                            if isinstance(self.task, HttpTask):
-                                self.task.fileSize = expectedLength
+                        await writer.truncate(0)
+                        subworker.receivedBytes = 0
                         async for chunk in response.stream():
                             if isinstance(chunk, HeaderMap) or not chunk:
                                 continue
-                            pwrite(fd, chunk, subworker.receivedBytes)
+                            await writer.write(subworker.receivedBytes, chunk)
                             subworker.receivedBytes += len(chunk)
                             self._reportSpeed(len(chunk))
                             await self._waitForSpeedLimit()
@@ -449,26 +418,28 @@ class HttpTaskStep(TaskStep):
                                 break
                     finally:
                         response.close()
-                    if not self.isFinishing and expectedLength is not None and subworker.receivedBytes != expectedLength:
-                        raise Exception("服务器返回的数据不完整")
-                    ftruncate(fd, subworker.receivedBytes)
+                    await writer.truncate(subworker.receivedBytes)
                     return
                 except CancelledError:
                     raise
-                except (PermanentDownloadError, TaskError):
+                except PermanentDownloadError:
                     raise
                 except Exception as e:
                     if isinstance(e, OSError) and e.errno in FATAL_IO_ERRNO:
                         raise
                     if self.isFinishing:
-                        ftruncate(fd, subworker.receivedBytes)
+                        await writer.truncate(subworker.receivedBytes)
                         return
+                    if subworker.receivedBytes > 0:
+                        await writer.truncate(subworker.receivedBytes)
+                        raise TaskError("连接已中断，已下载的内容已保留（{detail}）", detail=str(e) or type(e).__name__) from e
                     logger.opt(exception=e).error("下载分片失败，将在 5 秒后重试 {}", self.outputPath)
                     await asyncio.sleep(5)
                 finally:
                     client.close()
 
         else:
+            badRangeCount = 0
             while True:
                 # 已被左侧分片并入
                 if subworker not in self.subworkers:
@@ -478,18 +449,27 @@ class HttpTaskStep(TaskStep):
                     self.subworkers.remove(right)
                 if subworker.position > subworker.end:
                     break
-                client = buildClient(emulation=self._emulation, userAgent=self.userAgent or None, readTimeout=STREAM_READ_TIMEOUT)
+                client = buildClient(
+                    emulation=self._emulation,
+                    headers=self.headers or None,
+                    userAgent=self.userAgent or None,
+                    sourceUserAgent=self._sourceUa,
+                    readTimeout=STREAM_READ_TIMEOUT,
+                )
                 try:
                     # https://github.com/XiaoYouChR/Ghost-Downloader-3/issues/888
                     shouldConfirmFileSize = isinstance(self.task, HttpTask) and self.subworkers == [subworker] and subworker.position == 0
                     httpPos = self.httpByteOffset + subworker.position
                     # 请求至 Step 末尾，以便直接并入右侧分片
                     httpEnd = self.httpByteOffset + self.fileSize - 1
-                    headers = {**self._effectiveHeaders, "accept-encoding": "identity"}
+                    headers = {"accept-encoding": "identity"}
                     if not shouldConfirmFileSize:
                         headers["range"] = f"bytes={httpPos}-{httpEnd}"
                     response = await client.get(self._effectiveUrl, headers=headers)
                     try:
+                        # 请求在途时可能已被左侧并入，先于状态码检查直接丢弃响应
+                        if subworker not in self.subworkers:
+                            return
                         status = response.status.as_int()
                         if status in PERMANENT_STATUS or response.headers.contains_key("cf-mitigated"):
                             raise PermanentDownloadError(status)
@@ -501,39 +481,56 @@ class HttpTaskStep(TaskStep):
                             length = bytes(response.headers.get("content-length") or b"")
                             if length.isdigit():
                                 self.fileSize = self.task.fileSize = int(length)
+                                if self.fileSize == 0:
+                                    await writer.truncate(0)
+                                    return
                                 subworker.end = self.fileSize - 1
-                                ftruncate(fd, self.fileSize)
+                                await writer.truncate(self.fileSize)
                             else:
                                 # 缺少 Content-Length 时无法校验 Range
                                 self.canUseRangeRequests = False
                                 self.fileSize = self.task.fileSize = SpecialFileSize.UNKNOWN
                                 subworker.end = sys.maxsize
                         else:
-                            if status == 200:
-                                raise RangeNotSupportedError()
-                            if status != 206:
-                                raise Exception(f"服务器拒绝了范围请求，状态码：{status}")
                             total = self.fileSize if isinstance(self.task, HttpTask) else None
-                            if not matchRange(bytes(response.headers.get("content-range") or b""), httpPos, httpEnd, total):
+                            if status == 206 and matchRange(bytes(response.headers.get("content-range") or b""), httpPos, httpEnd, total):
+                                self._isRangeConfirmed = True
+                                badRangeCount = 0
+                            elif status in {200, 206}:
+                                if not subworker.receivedBytes and self.subworkers[0] is not subworker:
+                                    raise Exception(f"范围请求返回异常响应，状态码：{status}")
+                                # 已证实 206、局部区间下载，或已有进度时仅收到 200 -> 绝不清盘，重试满上限后保进度报错
+                                if self._isRangeConfirmed or self.httpByteOffset > 0 or (
+                                    status == 200 and any(sw.receivedBytes > 0 for sw in self.subworkers)
+                                ):
+                                    badRangeCount += 1
+                                    if badRangeCount >= MAX_BAD_RANGE_RESPONSES:
+                                        raise TaskError("服务器返回了异常的范围响应")
+                                    raise Exception(f"范围请求返回异常响应，状态码：{status}")
                                 raise RangeNotSupportedError()
+                            else:
+                                raise Exception(f"服务器拒绝了范围请求，状态码：{status}")
                         self._effectiveUrl = str(response.url)
                         if len(self.subworkers) == 1 and self.canUseRangeRequests:
                             for newSw in self._splitSlowest(self.subworkerCount):
-                                self._taskGroup.create_task(self._runSubworker(newSw, fd))
+                                self._taskGroup.create_task(self._runSubworker(newSw, writer))
                         async for chunk in response.stream():
                             if isinstance(chunk, HeaderMap) or not chunk:
                                 continue
-                            if not subworker.receivedBytes and subworker not in self.subworkers:
+                            if subworker not in self.subworkers:
                                 return
                             while subworker.end < subworker.position + len(chunk) and (right := self._emptyRightOf(subworker)):
                                 subworker.end = right.end
                                 self.subworkers.remove(right)
                             remaining = subworker.end - subworker.position + 1
-                            if len(chunk) > remaining:
-                                chunk = chunk[:remaining]
-                            pwrite(fd, chunk, subworker.position)
-                            subworker.receivedBytes += len(chunk)
-                            self._reportSpeed(len(chunk))
+                            if remaining <= 0:
+                                break
+                            view = memoryview(chunk)[:remaining] if len(chunk) > remaining else chunk
+                            await writer.write(subworker.position, view)
+                            if subworker not in self.subworkers:
+                                return
+                            subworker.receivedBytes += len(view)
+                            self._reportSpeed(len(view))
                             await self._waitForSpeedLimit()
                             if subworker.position > subworker.end or self.isFinishing:
                                 break
@@ -541,7 +538,7 @@ class HttpTaskStep(TaskStep):
                         response.close()
 
                     if not self.canUseRangeRequests:
-                        ftruncate(fd, subworker.position)
+                        await writer.truncate(subworker.position)
                         return
                     if subworker.position > subworker.end:
                         subworker.receivedBytes = subworker.end - subworker.start + 1
@@ -553,10 +550,13 @@ class HttpTaskStep(TaskStep):
                 except Exception as e:
                     if isinstance(e, OSError) and e.errno in FATAL_IO_ERRNO:
                         raise
-                    if self.isFinishing:
-                        ftruncate(fd, subworker.position)
+                    if self.isFinishing and not self.canUseRangeRequests:
+                        await writer.truncate(subworker.position)
                         return
                     if not self.canUseRangeRequests:
+                        if subworker.receivedBytes > 0:
+                            await writer.truncate(subworker.position)
+                            raise TaskError("连接已中断，已下载的内容已保留（{detail}）", detail=str(e) or type(e).__name__) from e
                         raise RangeNotSupportedError() from e
                     # 服务器限流时仅拒绝新连接，尚未收到数据的分片留待左侧分片并入
                     if not subworker.receivedBytes and self.subworkers[0] is not subworker:
@@ -580,11 +580,12 @@ class HttpTaskStep(TaskStep):
         self._accelCheckTime = 0
         shouldDeleteRecord = False
 
-        self._effectiveHeaders = {**self.headers}
-        if self.userAgent and not any(k.lower() == "user-agent" for k in self.headers):
-            self._effectiveHeaders["user-agent"] = self.userAgent
-
-        self._emulation = toEmulation(self.clientProfile or cfg.clientProfile.value, "")
+        profile = self.clientProfile or cfg.clientProfile.value
+        self._sourceUa = (
+            next((v for k, v in self.headers.items() if k.lower() == "user-agent"), "")
+            if profile == "auto" and not self.userAgent else ""
+        )
+        self._emulation = toEmulation(profile, self._sourceUa)
         self._effectiveUrl = self.url
         self.isFinishing = False
 
@@ -594,66 +595,68 @@ class HttpTaskStep(TaskStep):
             self._deleteRecord()
             self.subworkers = self._buildSubworkers()
 
-        openMode = os.O_RDWR | os.O_CREAT
-        if not self.canUseRangeRequests:
-            openMode |= os.O_TRUNC
-        self._fd = os.open(self.outputPath, openMode, 0o666)
-
-        if not isResuming and self.fileSize > 0:
-            try:
-                ftruncate(self._fd, self.fileSize)
-            except Exception as e:
-                logger.opt(exception=e).error("{} 预分配文件大小失败", self.outputPath)
-
         try:
-            while True:
-                supervisor = asyncio.create_task(self._supervise())
-                try:
-                    self._taskGroup = TaskGroup()
-                    async with self._taskGroup:
-                        for subworker in list(self.subworkers):
-                            self._taskGroup.create_task(self._runSubworker(subworker, self._fd))
-                        if isResuming:
-                            for newSw in self._splitSlowest(self.subworkerCount - len(self.subworkers) + 1):
-                                self._taskGroup.create_task(self._runSubworker(newSw, self._fd))
+            async with FileWriter(self.outputPath) as writer:
+                self._writer = writer
+                if not isResuming and self.fileSize > 0:
+                    try:
+                        await writer.truncate(self.fileSize)
+                    except Exception as e:
+                        logger.opt(exception=e).error("{} 预分配文件大小失败", self.outputPath)
 
-                    shouldDeleteRecord = True
-                    break
-                except CancelledError:
-                    self.setStatus(TaskStatus.PAUSED)
-                    raise
-                except ExceptionGroup as eg:
-                    taskError = next((e for e in eg.exceptions if isinstance(e, TaskError)), None)
-                    if taskError is not None:
-                        raise taskError from eg
-                    if any(isinstance(e, RangeNotSupportedError) for e in eg.exceptions):
-                        if isResuming:
-                            # https://github.com/XiaoYouChR/Ghost-Downloader-3/issues/377
-                            logger.warning("续传的范围对不上，重新下载 {}", self.outputPath)
-                            isResuming = False
-                        else:
-                            logger.warning("服务器不支持范围请求，降级为单流下载 {}", self.outputPath)
-                            self.canUseRangeRequests = False
-                        self.subworkers = self._buildSubworkers()
-                        ftruncate(self._fd, 0)
-                        self._deleteRecord()
-                        self._speedHistory.clear()
-                        self._accelCheckTime = 0
-                        continue
+                while True:
+                    self._isRangeConfirmed = False
+                    supervisor = asyncio.create_task(self._supervise(writer))
+                    try:
+                        try:
+                            self._taskGroup = TaskGroup()
+                            async with self._taskGroup:
+                                for subworker in list(self.subworkers):
+                                    self._taskGroup.create_task(self._runSubworker(subworker, writer))
+                                if isResuming:
+                                    for newSw in self._splitSlowest(self.subworkerCount - len(self.subworkers) + 1):
+                                        self._taskGroup.create_task(self._runSubworker(newSw, writer))
+                        finally:
+                            if not supervisor.done():
+                                supervisor.cancel()
+                            with suppress(CancelledError, OSError):
+                                await supervisor
 
-                    cause = eg.exceptions[0]
-                    if isinstance(cause, PermanentDownloadError):
-                        raise TaskError("服务器返回了错误（{status}）", status=cause.status) from eg
-                    if isinstance(cause, OSError) and cause.errno in FATAL_IO_ERRNO:
-                        raise TaskError("磁盘空间不足") from eg
-                    raise cause from eg
-                finally:
-                    if not supervisor.done():
-                        supervisor.cancel()
-                        with suppress(CancelledError):
-                            await supervisor
+                        break
+                    except CancelledError:
+                        self.setStatus(TaskStatus.PAUSED)
+                        raise
+                    except ExceptionGroup as eg:
+                        for exc in eg.exceptions:
+                            if isinstance(exc, PermanentDownloadError):
+                                raise TaskError("服务器返回了错误（{status}）", status=exc.status) from eg
+                            if isinstance(exc, OSError) and exc.errno in FATAL_IO_ERRNO:
+                                raise TaskError("磁盘空间不足") from eg
+                            if isinstance(exc, TaskError):
+                                raise exc from eg
+                        if any(isinstance(e, RangeNotSupportedError) for e in eg.exceptions):
+                            if isResuming:
+                                # https://github.com/XiaoYouChR/Ghost-Downloader-3/issues/377
+                                logger.warning("续传的范围对不上，重新下载 {}", self.outputPath)
+                                isResuming = False
+                            else:
+                                logger.warning("服务器不支持范围请求，降级为单流下载 {}", self.outputPath)
+                                self.canUseRangeRequests = False
+                            self.subworkers = self._buildSubworkers()
+                            await writer.truncate(0)
+                            self._deleteRecord()
+                            self._speedHistory.clear()
+                            self._accelCheckTime = 0
+                            continue
+                        raise eg.exceptions[0] from eg
+
+            shouldDeleteRecord = True
+        except OSError as e:
+            if e.errno in FATAL_IO_ERRNO:
+                raise TaskError("磁盘空间不足") from e
+            raise
         finally:
-            os.close(self._fd)
+            self._writer = None
             if shouldDeleteRecord:
                 self._deleteRecord()
                 if cfg.shouldPreserveLastModified.value and self.lastModified:

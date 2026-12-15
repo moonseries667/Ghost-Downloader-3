@@ -353,7 +353,7 @@ jobs:
           }
 
           $patchFile = "patch-Windows-${{ matrix.architecture }}-${baseVer}-to-${{ env.VERSION }}.hdiff"
-          & "hdiffpatch/${{ matrix.hdiff_arch }}/hdiffz.exe" -f "$oldDir" dist/Ghost-Downloader-3.dist "$patchFile"
+          & "hdiffpatch/${{ matrix.hdiff_arch }}/hdiffz.exe" -f -c-lzma2 "$oldDir" dist/Ghost-Downloader-3.dist "$patchFile"
           echo "PATCH_FILE=$patchFile" >> $env:GITHUB_ENV
 
       - name: Upload to release
@@ -385,7 +385,7 @@ jobs:
       matrix:
         include:
           - architecture: arm64
-            runner: macos-15
+            runner: macos-26
             openssl_workaround: 'false'
           - architecture: x86_64
             runner: macos-15-intel
@@ -434,7 +434,7 @@ jobs:
 
       - name: Build updater
         run: |
-          cmake -B build-updater -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=${{ matrix.architecture }} tools/updater
+          cmake -B build-updater -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=${{ matrix.architecture }} -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 tools/updater
           cmake --build build-updater
           cp build-updater/updater "dist/Ghost Downloader.app/Contents/MacOS/"
           cp macos/hpatchz "dist/Ghost Downloader.app/Contents/MacOS/"
@@ -587,7 +587,7 @@ jobs:
           find "$NEW_COPY/Contents/MacOS" -type l -delete 2>/dev/null || true
 
           PATCH_FILE="patch-macOS-${{ matrix.architecture }}-${BASE_VER}-to-${{ env.VERSION }}.hdiff"
-          HDIFF_FLAGS="-f"
+          HDIFF_FLAGS="-f -c-lzma2"
           # Transition: exclude old features/ to avoid corruption from hot-updated packs
           if [ ! -d "$OLD_COPY/Contents/Resources/features" ]; then
             HDIFF_FLAGS="$HDIFF_FLAGS -g-old#Contents/MacOS/features/"
@@ -642,7 +642,18 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake desktop-file-utils libegl1-mesa-dev libzstd1
+          sudo apt-get install -y \
+            cmake \
+            desktop-file-utils \
+            libegl1-mesa-dev \
+            libzstd1 \
+            libxcb-cursor0 \
+            libxcb-icccm4 \
+            libxcb-image0 \
+            libxcb-keysyms1 \
+            libxcb-render-util0 \
+            libxcb-util1 \
+            patchelf
           uv python install 3.13
           uv sync
 
@@ -693,9 +704,28 @@ jobs:
           uv run scripts/deploy.py
           chmod +x "dist/Ghost-Downloader-3.dist/Ghost-Downloader-3.bin"
 
-      - name: Verify Linux input method plugins
+      - name: Bundle and verify Linux Qt runtime
         run: |
-          IM_DIR="dist/Ghost-Downloader-3.dist/PySide6/qt-plugins/platforminputcontexts"
+          # Nuitka skips /usr/lib libs; bundle only non-excludelist runtime deps into
+          # the shared dist dir (covering .tar.xz and .AppImage), leaving host driver libs to the OS.
+          DIST_DIR="$(realpath dist/Ghost-Downloader-3.dist)"
+          LIB_DIR="/usr/lib/${{ matrix.appimage_arch }}-linux-gnu"
+          IM_DIR="$DIST_DIR/PySide6/qt-plugins/platforminputcontexts"
+          BUNDLED_LIBS=(
+            libzstd.so.1
+            libxcb-cursor.so.0
+            libxcb-icccm.so.4
+            libxcb-image.so.0
+            libxcb-keysyms.so.1
+            libxcb-render-util.so.0
+            libxcb-util.so.1
+          )
+
+          for lib in "${BUNDLED_LIBS[@]}"; do
+            cp -L "$LIB_DIR/$lib" "$DIST_DIR/$lib"
+            patchelf --force-rpath --set-rpath '$ORIGIN' "$DIST_DIR/$lib"
+          done
+
           test -f "$IM_DIR/libfcitx5platforminputcontextplugin.so"
           test -f "$IM_DIR/libibusplatforminputcontextplugin.so"
           test -f "$IM_DIR/libcomposeplatforminputcontextplugin.so"
@@ -706,6 +736,16 @@ jobs:
             echo "$LDD_OUT"
             if grep -q "not found" <<< "$LDD_OUT"; then
               echo "::error::Missing shared library dependency in $plugin"
+              exit 1
+            fi
+          done
+
+          LDD_OUT=$(ldd "$DIST_DIR/PySide6/qt-plugins/platforms/libqxcb.so")
+          echo "$LDD_OUT"
+          for lib in "${BUNDLED_LIBS[@]}"; do
+            resolved=$(awk -v lib="$lib" '$1 == lib && $2 == "=>" { print ($3 == "not" ? "not found" : $3); exit }' <<< "$LDD_OUT")
+            if [ ! -f "$resolved" ] || [ "$(realpath "$resolved")" != "$DIST_DIR/$lib" ]; then
+              echo "::error::libqxcb.so did not resolve $lib to $DIST_DIR/$lib (got: ${resolved:-missing})"
               exit 1
             fi
           done
@@ -729,7 +769,6 @@ jobs:
             "$APPDIR/usr/share/icons/hicolor/256x256/apps"
 
           cp -R "$DIST_DIR"/. "$APPDIR/usr/lib/$PACKAGE_NAME/"
-          cp /usr/lib/*/libzstd.so.1 "$APPDIR/usr/lib/$PACKAGE_NAME/"
 
           ln -s "../lib/$PACKAGE_NAME/Ghost-Downloader-3.bin" "$APPDIR/usr/bin/$PACKAGE_NAME"
           ln -s "usr/bin/$PACKAGE_NAME" "$APPDIR/AppRun"
@@ -807,7 +846,7 @@ jobs:
           gh release download "v$BASE_VER" -p "$BASE_TAR" -D prev-download/
           tar -xJf "prev-download/$BASE_TAR" -C prev-dir
           PATCH_FILE="patch-Linux-${{ matrix.architecture }}-${BASE_VER}-to-${{ env.VERSION }}.hdiff"
-          "hdiffpatch/${{ matrix.hdiff_arch }}/hdiffz" -f prev-dir dist/Ghost-Downloader-3.dist "$PATCH_FILE"
+          "hdiffpatch/${{ matrix.hdiff_arch }}/hdiffz" -f -c-lzma2 prev-dir dist/Ghost-Downloader-3.dist "$PATCH_FILE"
           rm -rf prev-download prev-dir
           echo "PATCH_FILE=$PATCH_FILE" >> "$GITHUB_ENV"
 

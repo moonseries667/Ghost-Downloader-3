@@ -7,29 +7,23 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import timedelta
 from pathlib import Path
 from struct import pack, unpack
 from typing import TYPE_CHECKING, Any
 
-import certifi
 from loguru import logger
-from wreq import Client, Emulation, HeaderMap, Proxy
-from wreq.dns import DnsOptions
-from wreq.redirect import Policy
+from wreq import Client, HeaderMap
 
-from app.client import toEmulation
+from app.client import buildClient, toEmulation
 from app.config.cfg import cfg, proxy
 from app.models.task import TaskError, TaskStatus
-from app.platform.sysio import ftruncate, pwrite
+from app.platform.sysio import FileHandle
 from http_pack.task import (
     FATAL_IO_ERRNO, HTML_RESPONSE_ERROR, isUnexpectedHtml, matchRange,
 )
 from .client import QUARK_PC_UA
 
 if TYPE_CHECKING:
-    from wreq import ClientConfig
-
     from .task import QuarkStep
 
 CHUNK_SIZE = 8 * 1024 * 1024
@@ -65,71 +59,7 @@ class ChunkSpan:
     position: int
 
 
-def buildQuarkHttpClient(
-    *,
-    emulation: Emulation | None = ...,
-    headers: dict | None = None,
-    userAgent: str | None = None,
-    sourceUserAgent: str = "",
-    timeout: int | float | None = None,
-    connectTimeout: int | float | None = None,
-    readTimeout: int | float | None = None,
-    shouldVerifySsl: bool | None = None,
-    http1Only: bool = False,
-    poolMaxIdlePerHost: int | None = None,
-    poolIdleTimeout: int | float | None = None,
-) -> Client:
-    resolved = toEmulation("") if emulation is ... else emulation
-    if shouldVerifySsl is None:
-        shouldVerifySsl = cfg.shouldVerifySsl.value
-    config: ClientConfig = {
-        "tls_verify": Path(certifi.where()) if shouldVerifySsl else False,
-        "redirect": Policy.limited(10),
-    }
-    if cfg.shouldUseSystemDns.value:
-        config["dns_options"] = DnsOptions(system_dns=True)
-
-    url = proxy()
-    if url:
-        config["proxies"] = [Proxy.all(url)]
-    else:
-        config["no_proxy"] = True
-
-    if resolved is not None:
-        config["emulation"] = resolved
-
-    if headers:
-        if resolved is not None:
-            if sourceUserAgent and not userAgent:
-                config["headers"] = dict(headers)
-            else:
-                filtered = {
-                    k: v for k, v in headers.items()
-                    if k.lower() != "user-agent" and not k.lower().startswith("sec-ch-ua")
-                }
-                if userAgent:
-                    filtered["user-agent"] = userAgent
-                config["headers"] = filtered
-        else:
-            if userAgent:
-                headers = {**headers, "user-agent": userAgent}
-            config["headers"] = headers
-    elif userAgent:
-        config["headers"] = {"user-agent": userAgent}
-
-    if timeout is not None:
-        config["timeout"] = timedelta(seconds=timeout)
-    if connectTimeout is not None:
-        config["connect_timeout"] = timedelta(seconds=connectTimeout)
-    if readTimeout is not None:
-        config["read_timeout"] = timedelta(seconds=readTimeout)
-    if http1Only:
-        config["http1_only"] = True
-    if poolMaxIdlePerHost is not None:
-        config["pool_max_idle_per_host"] = poolMaxIdlePerHost
-    if poolIdleTimeout is not None:
-        config["pool_idle_timeout"] = timedelta(seconds=poolIdleTimeout)
-    return Client(**config)
+buildQuarkHttpClient = buildClient
 
 
 def buildDownloadClient(maxConnections: int) -> Client:
@@ -317,13 +247,12 @@ async def runStepTransfer(
         allSpans = []
         queue = deque()
 
-    openMode = os.O_RDWR | os.O_CREAT
     if not step.canUseRangeRequests:
-        openMode |= os.O_TRUNC
-    fd = os.open(step.outputPath, openMode, 0o666)
+        os.close(os.open(step.outputPath, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o666))
 
     ioLock = threading.Lock()
     isClosed = False
+    handle = FileHandle(step.outputPath)
     fileLock = asyncio.Lock()
     shouldDeleteRecord = False
     flushedBytes = sum(span.position - span.start for span in allSpans)
@@ -342,22 +271,20 @@ async def runStepTransfer(
         if step.fileSize > 0:
             step.progress = min(100.0, (flushedBytes / step.fileSize) * 100)
 
-    def safePwrite(data: bytes, offset: int) -> None:
+    def safeWrite(data: bytes, offset: int) -> None:
         with ioLock:
-            if isClosed:
-                return
-            pwrite(fd, data, offset)
+            if not isClosed:
+                handle.writeBatch([(offset, data)])
 
-    def safeFtruncate(size: int) -> None:
+    def safeTruncate(size: int) -> None:
         with ioLock:
-            if isClosed:
-                return
-            ftruncate(fd, size)
+            if not isClosed:
+                handle.truncate(size)
 
-    async def writePwrite(data: bytes, offset: int) -> None:
+    async def writeChunk(data: bytes, offset: int) -> None:
         try:
             async with fileLock:
-                await asyncio.to_thread(safePwrite, data, offset)
+                await asyncio.to_thread(safeWrite, data, offset)
         except OSError as exc:
             if exc.errno in FATAL_IO_ERRNO:
                 raise FatalIoError(exc) from exc
@@ -454,14 +381,14 @@ async def runStepTransfer(
                                 if len(buffer) >= WRITE_BUFFER_SIZE:
                                     data = bytes(buffer)
                                     buffer.clear()
-                                    await writePwrite(data, writeOffset)
+                                    await writeChunk(data, writeOffset)
                                     writeOffset += len(data)
                                     chunk.position = writeOffset
                                     markFlushed(len(data))
                             if buffer:
                                 data = bytes(buffer)
                                 buffer.clear()
-                                await writePwrite(data, writeOffset)
+                                await writeChunk(data, writeOffset)
                                 writeOffset += len(data)
                                 chunk.position = writeOffset
                                 markFlushed(len(data))
@@ -474,7 +401,7 @@ async def runStepTransfer(
                         if shouldFlushOnExit and buffer:
                             data = bytes(buffer)
                             buffer.clear()
-                            await writePwrite(data, writeOffset)
+                            await writeChunk(data, writeOffset)
                             writeOffset += len(data)
                             chunk.position = writeOffset
                             markFlushed(len(data))
@@ -517,7 +444,7 @@ async def runStepTransfer(
             isFinished = False
 
             try:
-                await asyncio.to_thread(safeFtruncate, 0)
+                await asyncio.to_thread(safeTruncate, 0)
             except OSError as exc:
                 if exc.errno in FATAL_IO_ERRNO:
                     raise FatalIoError(exc) from exc
@@ -569,7 +496,7 @@ async def runStepTransfer(
                             if len(buffer) >= WRITE_BUFFER_SIZE:
                                 data = bytes(buffer)
                                 buffer.clear()
-                                await writePwrite(data, writeOffset)
+                                await writeChunk(data, writeOffset)
                                 writeOffset += len(data)
                                 step.receivedBytes = writeOffset
                                 if step.fileSize > 0:
@@ -577,12 +504,12 @@ async def runStepTransfer(
                         if buffer:
                             data = bytes(buffer)
                             buffer.clear()
-                            await writePwrite(data, writeOffset)
+                            await writeChunk(data, writeOffset)
                             writeOffset += len(data)
                             step.receivedBytes = writeOffset
                         if expectedLength is not None and writeOffset != expectedLength:
                             raise RuntimeError("服务器返回的数据不完整")
-                        await asyncio.to_thread(safeFtruncate, writeOffset)
+                        await asyncio.to_thread(safeTruncate, writeOffset)
                         step.receivedBytes = writeOffset
                         step.progress = 100
                         isFinished = True
@@ -614,7 +541,7 @@ async def runStepTransfer(
     try:
         if not isResuming and step.fileSize > 0 and step.canUseRangeRequests:
             try:
-                await asyncio.to_thread(safeFtruncate, step.fileSize)
+                await asyncio.to_thread(safeTruncate, step.fileSize)
             except OSError as exc:
                 if exc.errno in FATAL_IO_ERRNO:
                     raise TaskError("磁盘空间不足") from exc
@@ -668,7 +595,7 @@ async def runStepTransfer(
     finally:
         with ioLock:
             isClosed = True
-            os.close(fd)
+            handle.close()
         if not shouldDeleteRecord and step.canUseRangeRequests and allSpans and (
             dirtyVersion != flushedVersion or not recordPath.exists()
         ):

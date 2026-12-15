@@ -150,6 +150,7 @@ class TaskPage(QWidget):
         self._bandSnapshot: set[str] = set()
         self._bandMerge = set.__or__
         self._tickingIds: set[str] = set()
+        self._deleteDeniedBar: InfoBar | None = None
 
         self._refreshListTimer = QTimer(self, singleShot=True)
         self._refreshListTimer.setInterval(0)
@@ -682,6 +683,10 @@ class TaskPage(QWidget):
             self.emptyStatusWidget.show()
 
     def _unmountCard(self, card: TaskCard) -> None:
+        # 隐藏持有焦点的卡片会触发 QScrollArea::focusNextPrevChild 回滚并同步重入 _refreshViewport
+        focused = QApplication.focusWidget()
+        if focused is not None and (focused is card or card.isAncestorOf(focused)):
+            focused.clearFocus()
         card.hide()
         # 嵌套事件循环（对话框 exec 等）可能正挂在卡片的栈帧上，
         # 此刻销毁会让栈回退进已删控件；推迟到回到主循环后的下次刷新
@@ -783,8 +788,7 @@ class TaskPage(QWidget):
     def _onChecksumCompleted(self, task: Task, _algorithm: str) -> None:
         self._onTickingStopped(task)
         if self.isVisible() and QApplication.activeModalWidget() is None:
-            from app.view.dialogs.task_drawer import TaskDrawer
-            TaskDrawer(task, self._taskService, self._featureService, self._categoryService, self.window()).show()
+            self._featureService.createTaskDrawer(task, self.window()).show()
 
     def _onChecksumStopped(self, task: Task, error) -> None:
         self._onTickingStopped(task)
@@ -904,6 +908,8 @@ class TaskPage(QWidget):
         )
 
     def _onFileDeleteDenied(self) -> None:
+        if self._deleteDeniedBar is not None:
+            return
         bar = InfoBar.warning(
             self.tr("文件删除受限"),
             self.tr("macOS 阻止了文件删除，请在 系统设置 > 隐私与安全性 > 完全磁盘访问权限 中添加 Ghost Downloader"),
@@ -916,3 +922,8 @@ class TaskPage(QWidget):
             QUrl("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
         ))
         bar.addWidget(button)
+        self._deleteDeniedBar = bar
+        bar.closedSignal.connect(self._onDeleteDeniedBarClosed)
+
+    def _onDeleteDeniedBarClosed(self) -> None:
+        self._deleteDeniedBar = None

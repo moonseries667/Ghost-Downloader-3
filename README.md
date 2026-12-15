@@ -2,11 +2,46 @@
   <a href="README_zh.md">简体中文</a> | English
 </h4>
 
-> [!NOTE]
-> <p align="center"><a href="https://www.swiftproxy.net/?ref=GhostDownloader"><img width="550" alt="Swiftproxy AD" src=".github/assets/ad/Swiftproxy.webp" /></a></p>
->
-> [Swiftproxy](https://www.swiftproxy.net/?ref=GhostDownloader) – Premium Global Residential Proxy Network
-Swiftproxy provides 90M+ real residential IPs across 220+ locations worldwide, helping users access global content and manage location-specific network connections. With rotating and static residential proxies, flexible geo-targeting, and HTTP(S)/SOCKS5 support, Swiftproxy is ideal for cross-region downloads, network testing, and browser automation. Free testing available, with 10% off using code `PROXY90`.
+<table>
+  <thead>
+    <tr>
+      <th colspan="2" align="left">Sponsor</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td align="center" valign="middle" width="346">
+        <a href="https://timidata.com/?utm_source=xiaoyouchr&amp;utm_medium=referral&amp;utm_campaign=xiaoyouchr"><img width="320" alt="TimiData AD" src=".github/assets/ad/TimiData.webp" /></a>
+      </td>
+      <td valign="middle">
+        <a href="https://timidata.com/?utm_source=xiaoyouchr&amp;utm_medium=referral&amp;utm_campaign=xiaoyouchr">TimiData</a> – Reliable Global Residential Proxies<br />
+        Access global residential IPs for cross-region downloads, web scraping, and automation. Enjoy non-expiring traffic, flexible rotating and sticky sessions, precise location targeting, and HTTP/SOCKS5 support. Residential proxies start at just $0.2/GB, with flexible plans to suit different workloads. Start your free trial today!
+      </td>
+    </tr>
+    <tr>
+      <td align="center" valign="middle" width="346">
+        <a href="https://www.swiftproxy.net/?ref=GhostDownloader"><img width="320" alt="Swiftproxy AD" src=".github/assets/ad/Swiftproxy.webp" /></a>
+      </td>
+      <td valign="middle">
+        <a href="https://www.swiftproxy.net/?ref=GhostDownloader">Swiftproxy</a> – Premium Global Residential Proxy Network<br />
+        Swiftproxy provides 90M+ real residential IPs across 220+ locations worldwide, helping users access global content and manage location-specific network connections. With rotating and static residential proxies, flexible geo-targeting, and HTTP(S)/SOCKS5 support, Swiftproxy is ideal for cross-region downloads, network testing, and browser automation. Free testing available, with 10% off using code <code>PROXY90</code>.
+      </td>
+    </tr>
+    <tr>
+      <td align="center" valign="middle" width="346">
+        <a href="https://ipstar.io/?referrer=ghost"><img width="320" alt="IPStar AD" src=".github/assets/ad/IPStar.webp" /></a>
+      </td>
+      <td valign="middle">
+        <a href="https://ipstar.io/?referrer=ghost">IPStar</a> – Global residential proxies for seamless downloads, web scraping, and automation. Access 90M+ genuine residential IPs across 190+ countries with 99.9%+ success rates and HTTP(S)/SOCKS5 support.<br />
+        ✅ Rotating Residential Proxies from $0.33/GB<br />
+        ✅ Static Residential Proxies from $0.60/IP<br />
+        ✅ Non-expiring traffic &amp; free trial<br />
+        🎁 Up to 8% recharge bonus + extra 5% on wallet top-ups<br />
+        <a href="https://ipstar.io/?referrer=ghost">Get Started with IPStar →</a>
+      </td>
+    </tr>
+  </tbody>
+</table>
 
 <!-- PROJECT LOGO -->
 <div align="center">
@@ -157,7 +192,7 @@ Thanks to all contributors who have participated in this project!
           <br />
           <sub><b>XiaoYouChR</b></sub></a>
         <br />
-        <sub><b>324042 words</b></sub>
+        <sub><b>325283 words</b></sub>
       </td>
       <td align="center" valign="top">
         <a href="https://crowdin.com/profile/hzzmonet"><img alt="logo" style="width: 64px" src="https://crowdin-static.cf-downloads.crowdin.com/avatar/17541058/medium/6d2519b5176d5dc224526a18f945002e.jpeg" />
@@ -166,7 +201,16 @@ Thanks to all contributors who have participated in this project!
           <br />
           <sub><b>(hzzmonet)</b></sub></a>
         <br />
-        <sub><b>15061 words</b></sub>
+        <sub><b>15226 words</b></sub>
+      </td>
+      <td align="center" valign="top">
+        <a href="https://crowdin.com/profile/Mu7amad"><img alt="logo" style="width: 64px" src="https://crowdin-static.cf-downloads.crowdin.com/avatar/18021799/medium/fdd2c8bf982f0429125921106f172849.jpeg" />
+          <br />
+          <sub><b>Mohamed Ezzat</b></sub>
+          <br />
+          <sub><b>(Mu7amad)</b></sub></a>
+        <br />
+        <sub><b>7621 words</b></sub>
       </td>
       <td align="center" valign="top">
         <a href="https://crowdin.com/profile/oocr"><img alt="logo" style="width: 64px" src="https://crowdin-static.cf-downloads.crowdin.com/avatar/18002969/medium/8dc2d6ceade5dc57fd4fccc62d874db0.jpeg" />
@@ -184,15 +228,35 @@ Thanks to all contributors who have participated in this project!
           <br />
           <sub><b>(Havokdan)</b></sub></a>
         <br />
-        <sub><b>4481 words</b></sub>
+        <sub><b>6023 words</b></sub>
+      </td>
+      <td align="center" valign="top">
+        <a href="https://crowdin.com/profile/bovirus"><img alt="logo" style="width: 64px" src="https://crowdin-static.cf-downloads.crowdin.com/avatar/11607/medium/51d26f62d2e3824f7bbc08277fd1a885_default.png" />
+          <br />
+          <sub><b>ROBERTO BORIOTTI</b></sub>
+          <br />
+          <sub><b>(bovirus)</b></sub></a>
+        <br />
+        <sub><b>2905 words</b></sub>
       </td>
       <td align="center" valign="top">
         <a href="https://crowdin.com/profile/i0ntempest"><img alt="logo" style="width: 64px" src="https://crowdin-static.cf-downloads.crowdin.com/avatar/17636930/medium/f6bf4e67c7b87221f2e7e04345f8c6b2.jpeg" />
           <br />
           <sub><b>i0ntempest</b></sub></a>
         <br />
-        <sub><b>2155 words</b></sub>
+        <sub><b>2351 words</b></sub>
       </td>
+      <td align="center" valign="top">
+        <a href="https://crowdin.com/profile/hoanghuy309"><img alt="logo" style="width: 64px" src="https://crowdin-static.cf-downloads.crowdin.com/avatar/16083826/medium/409c731780c82e349d5e2570c5c7191f.png" />
+          <br />
+          <sub><b>Huy Võ</b></sub>
+          <br />
+          <sub><b>(hoanghuy309)</b></sub></a>
+        <br />
+        <sub><b>1384 words</b></sub>
+      </td>
+    </tr>
+    <tr>
       <td align="center" valign="top">
         <a href="https://crowdin.com/profile/ReM2812"><img alt="logo" style="width: 64px" src="https://crowdin-static.cf-downloads.crowdin.com/avatar/17626502/medium/8d12a395a224c0f9d5546a8e5621186c.jpg" />
           <br />
@@ -218,8 +282,6 @@ Thanks to all contributors who have participated in this project!
         <br />
         <sub><b>602 words</b></sub>
       </td>
-    </tr>
-    <tr>
       <td align="center" valign="top">
         <a href="https://crowdin.com/profile/mediaket"><img alt="logo" style="width: 64px" src="https://crowdin-static.cf-downloads.crowdin.com/avatar/13669331/medium/ebf8aaccc9d72ed7690ac8aa7e116d8e.jpg" />
           <br />
@@ -266,8 +328,6 @@ Copyright © 2023-2026 XiaoYouChR.
 * [Kelpie](https://github.com/XiaoYouChR/Kelpie) The eD2k download engine behind Ghost Downloader's eD2k support
 * [libtorrent](https://github.com/arvidn/libtorrent) An efficient feature complete C++ bittorrent implementation
 * [loguru](https://github.com/Delgan/loguru) A library which aims to bring enjoyable logging in Python
-* [m3u8](https://github.com/globocom/m3u8) Python m3u8 parser
-* [mpegdash](https://github.com/sangoma/mpegdash) MPEG-DASH MPD parser
 * [N_m3u8DL-RE](https://github.com/nilaoda/N_m3u8DL-RE) Cross-platform DASH/HLS/MSS download tool powering Ghost Downloader's M3U8 support
 * [Nuitka](https://github.com/Nuitka/Nuitka) The Python compiler
 * [PyQt-Fluent-Widgets](https://github.com/zhiyiYo/PyQt-Fluent-Widgets) Powerful, extensible, and elegant Fluent Design-style widget library

@@ -1,4 +1,3 @@
-import type {CommandResult} from "../shared/types";
 import {SHOULD_OPEN_POPUP_ON_SENT_KEY} from "./constants";
 
 export type TabMessageStatus = "ok" | "no_receiver" | "runtime_error" | "no_response";
@@ -11,7 +10,9 @@ export type TabMessageResult<T> = {
 
 // Bridges store transient state here. Prefer session (cleared at browser close); Firefox
 // has no chrome.storage.session, so fall back to local.
-const bridgeStorage = chrome.storage.session ?? chrome.storage.local;
+function bridgeStorage(): chrome.storage.StorageArea {
+  return chrome.storage.session ?? chrome.storage.local;
+}
 
 export async function loadLocalState<T extends Record<string, unknown>>(defaults: T): Promise<T> {
   const items = await chrome.storage.local.get(defaults);
@@ -23,12 +24,12 @@ export async function saveLocalState(values: Record<string, unknown>): Promise<v
 }
 
 export async function loadSessionState<T extends Record<string, unknown>>(defaults: T): Promise<T> {
-  const items = await bridgeStorage.get(defaults);
+  const items = await bridgeStorage().get(defaults);
   return items as T;
 }
 
 export async function saveSessionState(values: Record<string, unknown>): Promise<void> {
-  await bridgeStorage.set(values);
+  await bridgeStorage().set(values);
 }
 
 export async function queryTabs(queryInfo: chrome.tabs.QueryInfo): Promise<chrome.tabs.Tab[]> {
@@ -114,9 +115,11 @@ export async function eraseDownloadFromHistory(downloadId: number): Promise<void
   });
 }
 
-export async function openActionPopup(...results: CommandResult[]): Promise<void> {
-  // A drafted task brings up a desktop window; our popup would steal its focus.
-  if (!chrome.action?.openPopup || !results.some((result) => result.ok && !result.isDrafted)) {
+const FOCUS_POPUP_WAIT_MS = 2000;
+let cancelPendingFocusPopup: (() => void) | null = null;
+
+export async function openActionPopup(): Promise<void> {
+  if (!chrome.action?.openPopup) {
     return;
   }
   const settings = await chrome.storage.local.get(SHOULD_OPEN_POPUP_ON_SENT_KEY);
@@ -124,9 +127,33 @@ export async function openActionPopup(...results: CommandResult[]): Promise<void
     return;
   }
 
+  cancelPendingFocusPopup?.();
   try {
     await chrome.action.openPopup();
+    return;
   } catch {
-    // The action that called us already succeeded — popup open is best-effort.
+    // Desktop draft dialog may still be releasing OS focus back to the browser; wait briefly.
   }
+
+  if (!chrome.windows?.onFocusChanged) {
+    return;
+  }
+  cancelPendingFocusPopup?.();
+  const onFocusChanged = (windowId: number) => {
+    if (windowId === chrome.windows.WINDOW_ID_NONE) {
+      return;
+    }
+    cleanup();
+    void chrome.action.openPopup().catch(() => {});
+  };
+  const timer = self.setTimeout(cleanup, FOCUS_POPUP_WAIT_MS);
+  function cleanup(): void {
+    self.clearTimeout(timer);
+    chrome.windows.onFocusChanged.removeListener(onFocusChanged);
+    if (cancelPendingFocusPopup === cleanup) {
+      cancelPendingFocusPopup = null;
+    }
+  }
+  cancelPendingFocusPopup = cleanup;
+  chrome.windows.onFocusChanged.addListener(onFocusChanged);
 }

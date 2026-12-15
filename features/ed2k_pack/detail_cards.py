@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import time
+from operator import attrgetter
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QCoreApplication
-from qfluentwidgets import CaptionLabel
 
 from app.format import toDockSpeed, toReadableSize, toReadableTime
-from app.view.dialogs.task_drawer import DetailCard, DetailTable, InfoRow
+from app.view.components.table_view import TableColumn
+from app.view.dialogs.task_drawer import DetailCard, InfoRow, TableTab
 from .cards import toHeldText
 from .kelpie import Link, Source
 from .session import ed2kSession
@@ -108,24 +109,28 @@ class ED2kCard(DetailCard):
             f"{task.shareRatioPercent / 100:.2f}", toReadableTime(task.seedingTimeSeconds)))
 
 
-class ED2kSourceCard(DetailCard):
+class ED2kSourceCard(TableTab[Source]):
     def __init__(self, task: ED2kTask, parent: QWidget | None = None) -> None:
-        super().__init__(self.tr("来源"), parent)
         self._task = task
-        self.table = DetailTable(
-            [self.tr("地址"), self.tr("客户端"), self.tr("状态"), self.tr("下载"), self.tr("渠道")],
-            stretchColumns=(1,), parent=self.card)
-        self.idleLabel = CaptionLabel(self.tr("任务运行时显示"), self.card)
-        self.bodyLayout.addWidget(self.table)
-        self.bodyLayout.addWidget(self.idleLabel)
+        super().__init__(
+            self.tr("来源"),
+            [
+                TableColumn(self.tr("地址"), attrgetter("address"), width=140),
+                TableColumn(self.tr("客户端"), attrgetter("software"), stretch=True),
+                TableColumn(self.tr("状态"), toSourceStatusText, sortKey=attrgetter("status", "rank"), width=92),
+                TableColumn(
+                    self.tr("下载"),
+                    lambda s: toDockSpeed(s.downloadRate) if s.downloadRate > 0 else "",
+                    sortKey=attrgetter("downloadRate"),
+                    width=84,
+                ),
+                TableColumn(self.tr("渠道"), lambda s: toChannelText(s.channel), width=76),
+            ],
+            rowKey=attrgetter("address"),
+            idleText=self.tr("任务运行时显示"),
+            parent=parent,
+        )
 
     def refresh(self) -> None:
         progress = ed2kSession.progressOf(self._task)
-        sources = progress.sources if progress is not None else ()
-        self.table.setVisible(bool(sources))
-        self.idleLabel.setVisible(not sources)
-        self.table.setRows([
-            (source.address, source.software, toSourceStatusText(source),
-             toDockSpeed(source.downloadRate) if source.downloadRate > 0 else "", toChannelText(source.channel))
-            for source in sources
-        ])
+        self.setItems(progress.sources if progress is not None else ())

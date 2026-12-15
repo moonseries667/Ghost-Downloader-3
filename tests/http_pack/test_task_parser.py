@@ -6,7 +6,7 @@ import pytest
 from aiohttp import web
 from wreq import exceptions as wreqExceptions
 
-import http_pack.pack as httpPack
+from app.config.cfg import cfg
 from app.models.pack import PackServices
 from app.models.task import (
     ResourceTaskOptions, SpecialFileSize, TaskError, TaskOptions, TaskStatus,
@@ -104,6 +104,40 @@ async def test_parse_unknown_size_single_stream_resource_skips_probe_and_downloa
     assert (downloadFolder / "a.zip").read_bytes() == CONTENT
 
 
+async def test_parse_applies_identity_preset_over_browser_headers(http, startServer, monkeypatch):
+    requests: list[web.Request] = []
+    url = await startServer(buildNamedHandler("preset.bin", requests))
+    monkeypatch.setattr(
+        cfg.identityPresets,
+        "value",
+        [{
+            "name": "LocalPreset",
+            "isEnabled": True,
+            "clientProfile": "raw",
+            "userAgent": "pan.baidu.com",
+            "hosts": ["127.0.0.1"],
+        }],
+    )
+    browserUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140.0.0.0 Safari/537.36"
+
+    task = await http.parse(ResourceTaskOptions(
+        url=url,
+        headers={
+            "user-agent": browserUa,
+            "sec-ch-ua": '"Google Chrome";v="140"',
+            "cookie": "sid=xyz",
+        },
+        sourceUserAgent=browserUa,
+    ))
+
+    assert isinstance(task, HttpTask)
+    assert len(requests) == 1
+    seen = {k.lower(): v for k, v in requests[0].headers.items()}
+    assert seen["user-agent"] == "pan.baidu.com"
+    assert not any(k.startswith("sec-ch-ua") for k in seen)
+    assert seen["cookie"] == "sid=xyz"
+
+
 @pytest.mark.parametrize("contentType", [
     "text/html; charset=utf-8",
     "application/xhtml+xml; charset=utf-8",
@@ -147,127 +181,3 @@ async def test_probe_allows_html_attachment(http, startServer):
 
     assert isinstance(task, HttpTask)
     assert task.name == "report.html"
-
-
-class FakeProbeStatus:
-    def __init__(self, code: int):
-        self._code = code
-
-    def as_int(self) -> int:
-        return self._code
-
-
-class FakeProbeResponse:
-    def __init__(
-        self,
-        statusCode: int,
-        url: str,
-        headers: list[tuple[bytes, bytes]],
-        statusError: Exception | None = None,
-    ):
-        self.status = FakeProbeStatus(statusCode)
-        self.url = url
-        self.headers = headers
-        self._statusError = statusError
-        self.closed = False
-
-    def raise_for_status(self) -> None:
-        if self._statusError is not None:
-            raise self._statusError
-
-    def close(self) -> None:
-        self.closed = True
-
-
-class FakeProbeClient:
-    def __init__(self, outcome: FakeProbeResponse | Exception):
-        self._outcome = outcome
-        self.closed = False
-
-    async def get(self, url: str, headers: dict[str, str] | None = None) -> FakeProbeResponse:
-        if isinstance(self._outcome, Exception):
-            raise self._outcome
-        return self._outcome
-
-    def close(self) -> None:
-        self.closed = True
-
-
-async def test_probe_retries_transient_errors(http, monkeypatch):
-    monkeypatch.setattr(httpPack, "PROBE_RETRY_DELAY", 0)
-    targetUrl = "https://cdn.example/report.bin"
-    response = FakeProbeResponse(
-        206,
-        targetUrl,
-        [
-            (b"content-range", b"bytes 1-1/1024"),
-            (b"content-disposition", b'attachment; filename="report.bin"'),
-            (b"content-type", b"application/octet-stream"),
-        ],
-    )
-    outcomes: list[FakeProbeResponse | Exception] = [
-        wreqExceptions.ConnectionError("SYSCALL (5)"),
-        wreqExceptions.ConnectionError("SYSCALL (5)"),
-        response,
-    ]
-    clients: list[FakeProbeClient] = []
-    clientKwargs: list[dict] = []
-
-    def fakeBuildClient(**kwargs):
-        clientKwargs.append(kwargs)
-        client = FakeProbeClient(outcomes[len(clients)])
-        clients.append(client)
-        return client
-
-    monkeypatch.setattr(httpPack, "buildClient", fakeBuildClient)
-
-    task = await http.parse(TaskOptions(url=targetUrl))
-
-    assert isinstance(task, HttpTask)
-    assert task.name == "report.bin"
-    assert task.fileSize == 1024
-    assert task.steps[0].canUseRangeRequests
-    assert len(clients) == 3
-    assert all(client.closed for client in clients)
-    assert all(kw["timeout"] == 30 and kw["readTimeout"] == 30 for kw in clientKwargs)
-    assert response.closed
-
-
-@pytest.mark.parametrize("error", [
-    wreqExceptions.StatusError("403"),
-    ValueError("bad response"),
-])
-async def test_probe_does_not_retry_non_transient_error(http, monkeypatch, error):
-    monkeypatch.setattr(httpPack, "PROBE_RETRY_DELAY", 0)
-    targetUrl = "https://cdn.example/report.bin"
-    response = (
-        FakeProbeResponse(403, targetUrl, [], statusError=error)
-        if isinstance(error, wreqExceptions.StatusError)
-        else None
-    )
-    outcome: FakeProbeResponse | Exception = response if response is not None else error
-    clients: list[FakeProbeClient] = []
-
-    def fakeBuildClient(**kwargs):
-        client = FakeProbeClient(outcome)
-        clients.append(client)
-        return client
-
-    monkeypatch.setattr(httpPack, "buildClient", fakeBuildClient)
-
-    with pytest.raises(type(error)):
-        await http.parse(TaskOptions(url=targetUrl))
-
-    assert len(clients) == 1
-    assert clients[0].closed
-    if response is not None:
-        assert response.closed
-
-
-def test_http_task_resolves_generic_x_gif_title():
-    url = "https://video.twimg.com/tweet_video/abc123.mp4"
-    task = HttpTask(name="主页 X.mp4", url=url)
-    assert task.name == "X_gif_abc123.mp4"
-
-    task.setName("作者 (@author) 的推文.mp4")
-    assert task.name == "作者 (@author) 的推文.mp4"

@@ -507,32 +507,26 @@ class BrowserService:
 
         if title:
             existingSuffix = Path(task.name).suffix
-            if existingSuffix:
-                titleSuffix = Path(title).suffix
-                if titleSuffix.lower() in {".m3u8", ".m3u", ".mpd"} and titleSuffix.lower() != existingSuffix.lower():
-                    title = title[:-len(titleSuffix)]
-                if not title.lower().endswith(existingSuffix.lower()):
-                    task.setName(title + existingSuffix)
-                else:
-                    task.setName(title)
+            if existingSuffix and not title.lower().endswith(existingSuffix.lower()):
+                task.setName(title + existingSuffix)
             else:
                 task.setName(title)
 
         shouldDraft = draft if draft is not None else cfg.shouldDraftTakenDownload.value
         if shouldDraft:
-            self._sendCreateTaskResult(session, requestId, CreateTaskStatus.DRAFTED)
+            self._sendCreateTaskResult(session, requestId, CreateTaskStatus.DRAFTED, taskId=task.taskId)
             self.taskDraftRequested.emit([task], None)
             return
 
         try:
             isAdded = self._taskService.add(task)
         except TaskError as e:
-            isAdded = False
+            self._sendCreateTaskResult(session, requestId, CreateTaskStatus.DRAFTED, taskId=task.taskId)
             self.taskDraftRequested.emit([task], e)
-        if not isAdded:
-            self._sendCreateTaskResult(session, requestId, CreateTaskStatus.DRAFTED)
             return
-        self._sendCreateTaskResult(session, requestId, CreateTaskStatus.CREATED, taskId=task.taskId)
+
+        status = CreateTaskStatus.CREATED if isAdded else CreateTaskStatus.DRAFTED
+        self._sendCreateTaskResult(session, requestId, status, taskId=task.taskId)
 
     def _onTaskParseFailed(self, error, session: BrowserClientSession, requestId: str, **_) -> None:
         self._sendCreateTaskResult(session, requestId, CreateTaskStatus.REJECTED, message=str(error))

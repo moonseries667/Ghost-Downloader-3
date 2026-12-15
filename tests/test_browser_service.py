@@ -210,15 +210,6 @@ async def test_add_task(browser, downloadFolder):
     assert (task.name, task.outputFolder) == ("Clip.mp4", downloadFolder / "out")
 
 
-async def test_add_task_strips_manifest_suffix_from_title(browser):
-    result = await createTask(browser, source="page_media", title="演示.m3u8",
-                              payload={"url": "http://test/演示.mp4"})
-
-    [task] = browser.engine.taskService.tasks
-    assert result["status"] == "created"
-    assert task.name == "演示.mp4"
-
-
 async def test_add_task_with_decryption_keys(browser):
     result = await createTask(browser, source="page_media", payload={
         "url": "http://test/master.m3u8", "decryptionKeys": ["kid:key"]})
@@ -233,6 +224,17 @@ async def test_add_draft_overrides_setting(browser):
     assert result["status"] == "drafted"
     assert browser.engine.taskService.tasks == []
     assert browser.drafted[0].url == "http://test/v.mp4"
+    assert result["taskId"] == browser.drafted[0].taskId
+
+
+async def test_add_drafts_when_setting_enabled(browser):
+    cfg.set(cfg.shouldDraftTakenDownload, True)
+
+    result = await createTask(browser, source="download", payload={"url": "http://test/v.mp4"})
+
+    assert result["status"] == "drafted"
+    assert browser.engine.taskService.tasks == []
+    assert result["taskId"] == browser.drafted[0].taskId
 
 
 async def test_add_drafts_name_conflict_left_to_user(browser, downloadFolder):
@@ -242,6 +244,7 @@ async def test_add_drafts_name_conflict_left_to_user(browser, downloadFolder):
     result = await createTask(browser, source="download", payload={"url": "http://test/v.mp4"})
 
     assert result["status"] == "drafted"
+    assert result["taskId"]
     assert browser.engine.taskService.tasks == []
 
 
@@ -260,7 +263,32 @@ async def test_add_into_blocked_folder_drafts_task_with_reason(browser, blockedF
     assert result["status"] == "drafted"
     assert browser.engine.taskService.tasks == []
     assert [task.url for task in browser.drafted] == ["http://test/v.mp4"]
+    assert result["taskId"] == browser.drafted[0].taskId
     assert str(blockedFolder) in str(browser.draftErrors[0])
+
+
+async def test_add_into_blocked_folder_sends_drafted_before_snapshot(browser, blockedFolder, downloadFolder):
+    def confirmImmediately(tasks, error):
+        for task in tasks:
+            task.setOptions({"outputFolder": str(downloadFolder)})
+            browser.engine.taskService.add(task, autoStart=False)
+
+    browser.service.taskDraftRequested.connect(confirmImmediately)
+    async with browser.open() as ws:
+        await requestSnapshot(browser, ws)
+        await ws.send(json.dumps({
+            "type": "create_task",
+            "requestId": "r1",
+            "source": "download",
+            "payload": {"url": "http://test/v.mp4", "path": str(blockedFolder)},
+        }))
+        first = json.loads(await asyncio.wait_for(ws.recv(), 2))
+        second = json.loads(await asyncio.wait_for(ws.recv(), 2))
+
+    assert first["type"] == "create_task_result"
+    assert first["status"] == "drafted"
+    assert second["type"] == "task_snapshot"
+    assert [task["taskId"] for task in second["tasks"]] == [first["taskId"]]
 
 
 async def requestSnapshot(browser, ws) -> dict:

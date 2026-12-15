@@ -1,10 +1,11 @@
 {
   "name": "ghost-downloader-browser-extension",
   "private": true,
-  "version": "2.3.4",
+  "version": "2.4.1",
   "type": "module",
   "scripts": {
     "build": "node ./scripts/build.mjs",
+    "test": "node ./scripts/test.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

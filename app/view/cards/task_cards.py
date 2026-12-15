@@ -97,8 +97,11 @@ TOGGLE_BUTTON = ButtonSpec("toggle", FluentIcon.PLAY, N("TaskCard", "暂停/继�
         enabled=t.canSeed and (not t.hasOutputFile or isExisting(t.outputPath))),
 })
 
-SELECT_FILES_BUTTON = ButtonSpec("selectFiles", FluentIcon.LIBRARY, N("TaskCard", "选择文件"),
-    states={None: lambda t: ButtonState(visible=bool(t.files) and len(t.files) > 1)})
+SELECT_FILES_BUTTON = ButtonSpec("selectFiles", FluentIcon.LIBRARY, N("TaskCard", "选择文件"), states={
+    None: lambda t: ButtonState(visible=bool(t.files) and len(t.files) > 1),
+    TaskStatus.COMPLETED: lambda t: ButtonState(
+        visible=bool(t.files) and len(t.files) > 1 and (t.isOutputFolder or not t.hasOutputFile)),
+})
 
 RING_SIZE = 16
 STOP_SIZE = 6
@@ -140,7 +143,7 @@ class ChecksumButton(ToolButton):
 CHECKSUM_BUTTON = ButtonSpec("checksum", FluentIcon.FINGERPRINT, N("TaskCard", "计算校验值"), ChecksumButton, states={
     None: lambda t: ButtonState(visible=not (bool(t.files) and len(t.files) > 1), enabled=False),
     TaskStatus.COMPLETED: lambda t: ButtonState(
-        visible=not (bool(t.files) and len(t.files) > 1),
+        visible=not (bool(t.files) and len(t.files) > 1) or (t.hasOutputFile and not t.isOutputFolder),
         enabled=t.hasOutputFile and isExisting(t.outputPath)),
 })
 
@@ -353,7 +356,7 @@ class TaskCard(CardWidget):
 
     def _setStatus(self, text: str) -> None:
         self.statusLabel.setTextColor()
-        self.statusLabel.setText(text)
+        self.statusLabel.setText(" ".join(text.splitlines()))
         self.statusLabel.show()
 
     def _refreshIcon(self) -> None:
@@ -436,8 +439,7 @@ class TaskCard(CardWidget):
         self.refresh()
 
     def _openDrawer(self) -> None:
-        from app.view.dialogs.task_drawer import TaskDrawer
-        TaskDrawer(self._task, self._taskService, self._featureService, self._categoryService, self.window()).show()
+        self._featureService.createTaskDrawer(self._task, self.window()).show()
 
     def setSelectionMode(self, enter: bool) -> None:
         self._isSelectionMode = enter
@@ -584,6 +586,14 @@ class TaskCard(CardWidget):
 
 class MultiFileTaskCard(TaskCard):
     fileSelectDialog: type[MessageBoxBase] | None = None
+
+    def createContextMenu(self) -> RoundMenu:
+        menu = super().createContextMenu()
+        if self.fileSelectDialog is not None and self._task.files and len(self._task.files) > 1:
+            selectFiles = Action(FluentIcon.LIBRARY, self.tr("选择文件"), self)
+            selectFiles.triggered.connect(self._onSelectFilesClicked)
+            menu.insertAction(menu.actions()[1], selectFiles)
+        return menu
 
     def _onSelectFilesClicked(self) -> None:
         if self.fileSelectDialog is None:

@@ -2,11 +2,46 @@
   简体中文 | <a href="README.md">English</a>
 </h4>
 
-> [!NOTE]
-> <p align="center"><a href="https://www.swiftproxy.net/?ref=GhostDownloader"><img width="550" alt="Swiftproxy AD" src=".github/assets/ad/Swiftproxy_zh.webp" /></a></p>
->
-> [Swiftproxy](https://www.swiftproxy.net/?ref=GhostDownloader) – 全球优质住宅代理网络
-Swiftproxy 提供覆盖全球 220 多个地区的 9000 万+真实住宅 IP，支持动态和静态住宅代理，帮助用户访问不同地区的网络内容，满足跨地区下载、网络测试和自动化浏览等需求。支持 HTTP(S)、SOCKS5 协议及灵活的地理位置定位，并提供免费测试。使用优惠码 `PROXY90` 可享 9 折优惠。
+<table>
+  <thead>
+    <tr>
+      <th colspan="2" align="left">赞助商</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td align="center" valign="middle" width="346">
+        <a href="https://timidata.com/?utm_source=xiaoyouchr&amp;utm_medium=referral&amp;utm_campaign=xiaoyouchr"><img width="320" alt="TimiData AD" src=".github/assets/ad/TimiData.webp" /></a>
+      </td>
+      <td valign="middle">
+        <a href="https://timidata.com/?utm_source=xiaoyouchr&amp;utm_medium=referral&amp;utm_campaign=xiaoyouchr">TimiData</a> – 全球高品质住宅代理服务商<br />
+        为跨地区资源下载、网页采集及自动化任务提供可靠的住宅代理服务。支持精准地区定位、轮换与粘性会话、HTTP/SOCKS5 协议，住宅流量永久有效。住宅代理低至 $0.2/GB，灵活套餐满足不同业务需求，现可申请免费测试！
+      </td>
+    </tr>
+    <tr>
+      <td align="center" valign="middle" width="346">
+        <a href="https://www.swiftproxy.net/?ref=GhostDownloader"><img width="320" alt="Swiftproxy AD" src=".github/assets/ad/Swiftproxy_zh.webp" /></a>
+      </td>
+      <td valign="middle">
+        <a href="https://www.swiftproxy.net/?ref=GhostDownloader">Swiftproxy</a> – 全球优质住宅代理网络<br />
+        Swiftproxy 提供覆盖全球 220 多个地区的 9000 万+真实住宅 IP，支持动态和静态住宅代理，帮助用户访问不同地区的网络内容，满足跨地区下载、网络测试和自动化浏览等需求。支持 HTTP(S)、SOCKS5 协议及灵活的地理位置定位，并提供免费测试。使用优惠码 <code>PROXY90</code> 可享 9 折优惠。
+      </td>
+    </tr>
+    <tr>
+      <td align="center" valign="middle" width="346">
+        <a href="https://ipstar.io/?referrer=ghost"><img width="320" alt="IPStar AD" src=".github/assets/ad/IPStar_zh.webp" /></a>
+      </td>
+      <td valign="middle">
+        <a href="https://ipstar.io/?referrer=ghost">IPStar</a> – 全球优质住宅代理服务商，专为跨地区下载、网页采集及自动化任务打造。覆盖全球190+国家和地区，拥有9000万+真实住宅IP，请求成功率超过99.9%，支持HTTP(S)/SOCKS5协议。<br />
+        ✅ 动态住宅代理低至 $0.33/GB<br />
+        ✅ 静态住宅代理低至 $0.60/IP<br />
+        ✅ 流量永久有效，支持免费测试<br />
+        🎁 充值最高享8%返点，钱包预充额外再送5%<br />
+        <a href="https://ipstar.io/?referrer=ghost">立即体验 IPStar →</a>
+      </td>
+    </tr>
+  </tbody>
+</table>
 
 <!-- PROJECT LOGO -->
 <div align="center">
@@ -158,7 +193,7 @@ ghd wait tsk_0123
           <br />
           <sub><b>XiaoYouChR</b></sub></a>
         <br />
-        <sub><b>324042 words</b></sub>
+        <sub><b>325283 words</b></sub>
       </td>
       <td align="center" valign="top">
         <a href="https://crowdin.com/profile/hzzmonet"><img alt="logo" style="width: 64px" src="https://crowdin-static.cf-downloads.crowdin.com/avatar/17541058/medium/6d2519b5176d5dc224526a18f945002e.jpeg" />
@@ -167,7 +202,16 @@ ghd wait tsk_0123
           <br />
           <sub><b>(hzzmonet)</b></sub></a>
         <br />
-        <sub><b>15061 words</b></sub>
+        <sub><b>15226 words</b></sub>
+      </td>
+      <td align="center" valign="top">
+        <a href="https://crowdin.com/profile/Mu7amad"><img alt="logo" style="width: 64px" src="https://crowdin-static.cf-downloads.crowdin.com/avatar/18021799/medium/fdd2c8bf982f0429125921106f172849.jpeg" />
+          <br />
+          <sub><b>Mohamed Ezzat</b></sub>
+          <br />
+          <sub><b>(Mu7amad)</b></sub></a>
+        <br />
+        <sub><b>7621 words</b></sub>
       </td>
       <td align="center" valign="top">
         <a href="https://crowdin.com/profile/oocr"><img alt="logo" style="width: 64px" src="https://crowdin-static.cf-downloads.crowdin.com/avatar/18002969/medium/8dc2d6ceade5dc57fd4fccc62d874db0.jpeg" />
@@ -185,15 +229,35 @@ ghd wait tsk_0123
           <br />
           <sub><b>(Havokdan)</b></sub></a>
         <br />
-        <sub><b>4481 words</b></sub>
+        <sub><b>6023 words</b></sub>
+      </td>
+      <td align="center" valign="top">
+        <a href="https://crowdin.com/profile/bovirus"><img alt="logo" style="width: 64px" src="https://crowdin-static.cf-downloads.crowdin.com/avatar/11607/medium/51d26f62d2e3824f7bbc08277fd1a885_default.png" />
+          <br />
+          <sub><b>ROBERTO BORIOTTI</b></sub>
+          <br />
+          <sub><b>(bovirus)</b></sub></a>
+        <br />
+        <sub><b>2905 words</b></sub>
       </td>
       <td align="center" valign="top">
         <a href="https://crowdin.com/profile/i0ntempest"><img alt="logo" style="width: 64px" src="https://crowdin-static.cf-downloads.crowdin.com/avatar/17636930/medium/f6bf4e67c7b87221f2e7e04345f8c6b2.jpeg" />
           <br />
           <sub><b>i0ntempest</b></sub></a>
         <br />
-        <sub><b>2155 words</b></sub>
+        <sub><b>2351 words</b></sub>
       </td>
+      <td align="center" valign="top">
+        <a href="https://crowdin.com/profile/hoanghuy309"><img alt="logo" style="width: 64px" src="https://crowdin-static.cf-downloads.crowdin.com/avatar/16083826/medium/409c731780c82e349d5e2570c5c7191f.png" />
+          <br />
+          <sub><b>Huy Võ</b></sub>
+          <br />
+          <sub><b>(hoanghuy309)</b></sub></a>
+        <br />
+        <sub><b>1384 words</b></sub>
+      </td>
+    </tr>
+    <tr>
       <td align="center" valign="top">
         <a href="https://crowdin.com/profile/ReM2812"><img alt="logo" style="width: 64px" src="https://crowdin-static.cf-downloads.crowdin.com/avatar/17626502/medium/8d12a395a224c0f9d5546a8e5621186c.jpg" />
           <br />
@@ -219,8 +283,6 @@ ghd wait tsk_0123
         <br />
         <sub><b>602 words</b></sub>
       </td>
-    </tr>
-    <tr>
       <td align="center" valign="top">
         <a href="https://crowdin.com/profile/mediaket"><img alt="logo" style="width: 64px" src="https://crowdin-static.cf-downloads.crowdin.com/avatar/13669331/medium/ebf8aaccc9d72ed7690ac8aa7e116d8e.jpg" />
           <br />
@@ -267,8 +329,6 @@ Copyright © 2023-2026 XiaoYouChR.
 * [Kelpie](https://github.com/XiaoYouChR/Kelpie) Ghost Downloader 的 eD2k 下载引擎
 * [libtorrent](https://github.com/arvidn/libtorrent) An efficient feature complete C++ bittorrent implementation
 * [loguru](https://github.com/Delgan/loguru) A library which aims to bring enjoyable logging in Python
-* [m3u8](https://github.com/globocom/m3u8) Python m3u8 parser
-* [mpegdash](https://github.com/sangoma/mpegdash) MPEG-DASH MPD parser
 * [N_m3u8DL-RE](https://github.com/nilaoda/N_m3u8DL-RE) Cross-platform DASH/HLS/MSS download tool powering Ghost Downloader's M3U8 support
 * [Nuitka](https://github.com/Nuitka/Nuitka) The Python compiler
 * [PyQt-Fluent-Widgets](https://github.com/zhiyiYo/PyQt-Fluent-Widgets) 强大、可扩展、美观优雅的 Fluent Design 风格组件库

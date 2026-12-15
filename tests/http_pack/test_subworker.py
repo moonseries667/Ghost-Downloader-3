@@ -405,7 +405,7 @@ async def test_run_writes_file_when_content_range_has_non_ascii_digits(startServ
     assert (tmp_path / "test.bin").read_bytes() == content
 
 
-async def test_run_restarts_single_stream_when_lengthless_response_breaks(startServer, tmp_path):
+async def test_run_keeps_received_bytes_when_lengthless_response_breaks(startServer, tmp_path):
     content = buildFileContent(20_000)
     compressed = gzip.compress(content)
     compressedRange = buildRangeHandler(compressed)
@@ -420,18 +420,64 @@ async def test_run_restarts_single_stream_when_lengthless_response_breaks(startS
         response.enable_chunked_encoding()
         await response.prepare(request)
         await response.write(content[:5000])
-        if fullGets == 1:
-            request.transport.close()
-            return response
-        await response.write(content[5000:])
+        request.transport.close()
         return response
 
     url = await startServer(breaksOnce)
     task, step = buildStep(url, tmp_path, fileSize=len(compressed), subworkerCount=4)
 
-    await runStep(step)
+    with pytest.raises(TaskError, match="连接已中断"):
+        await runStep(step)
 
+    assert fullGets == 1
+    assert step.receivedBytes == 5000
+    assert (tmp_path / "test.bin").read_bytes() == content[:5000]
+
+
+async def test_run_keeps_received_bytes_when_non_range_stream_breaks(startServer, tmp_path):
+    content = buildFileContent(8000)
+    requests = 0
+
+    async def liveEnded(request: web.Request) -> web.StreamResponse:
+        nonlocal requests
+        requests += 1
+        if requests > 1:
+            return web.Response(status=404)
+        response = web.StreamResponse(status=200)
+        response.enable_chunked_encoding()
+        await response.prepare(request)
+        await response.write(content)
+        request.transport.close()
+        return response
+
+    url = await startServer(liveEnded)
+    task, step = buildStep(url, tmp_path, fileSize=SpecialFileSize.UNKNOWN, subworkerCount=1,
+                           canUseRangeRequests=False)
+
+    with pytest.raises(TaskError, match="连接已中断"):
+        await runStep(step)
+
+    assert requests == 1
+    assert step.receivedBytes == len(content)
     assert (tmp_path / "test.bin").read_bytes() == content
+
+
+async def test_run_does_not_truncate_existing_file_on_permanent_error(startServer, tmp_path):
+    existing = buildFileContent(4096)
+    path = tmp_path / "test.bin"
+    path.write_bytes(existing)
+
+    async def gone(request: web.Request) -> web.Response:
+        return web.Response(status=404)
+
+    url = await startServer(gone)
+    task, step = buildStep(url, tmp_path, fileSize=SpecialFileSize.UNKNOWN, subworkerCount=1,
+                           canUseRangeRequests=False)
+
+    with pytest.raises(TaskError, match="404"):
+        await runStep(step)
+
+    assert path.read_bytes() == existing
 
 
 async def test_run_stops_speed_up_when_server_rejects_new_connections(startServer, tmp_path):
@@ -481,116 +527,6 @@ async def test_run_finishes_when_rejection_arrives_after_left_subworker_ends(sta
     async with asyncio.timeout(3):
         await runStep(step)
 
-    assert (tmp_path / "test.bin").read_bytes() == content
-
-
-async def test_single_stream_sends_identity_and_syncs_content_length(startServer, tmp_path):
-    content = buildFileContent(500)
-    acceptEncodings = []
-
-    async def fullBody(request: web.Request) -> web.Response:
-        acceptEncodings.append(request.headers.get("Accept-Encoding"))
-        return web.Response(body=content, headers={"Content-Length": str(len(content))})
-
-    url = await startServer(fullBody)
-    task, step = buildStep(
-        url, tmp_path, fileSize=SpecialFileSize.UNKNOWN, subworkerCount=1, canUseRangeRequests=False,
-    )
-
-    await runStep(step)
-
-    assert acceptEncodings == ["identity"]
-    assert step.fileSize == len(content)
-    assert task.fileSize == len(content)
-    assert (tmp_path / "test.bin").read_bytes() == content
-
-
-async def test_single_stream_retries_on_short_read_instead_of_completing(startServer, tmp_path, monkeypatch):
-    content = buildFileContent(1000)
-    attempts = 0
-    realSleep = asyncio.sleep
-
-    async def fastSleep(delay: float) -> None:
-        await realSleep(0.05 if delay >= 5 else delay)
-
-    monkeypatch.setattr("features.http_pack.task.asyncio.sleep", fastSleep)
-
-    async def truncatedThenFull(request: web.Request) -> web.Response:
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            request.transport.write(
-                f"HTTP/1.1 200 OK\r\nContent-Length: {len(content)}\r\nConnection: close\r\n\r\n".encode()
-                + content[:300]
-            )
-            request.transport.close()
-            return web.Response()
-        return web.Response(body=content, headers={"Content-Length": str(len(content))})
-
-    url = await startServer(truncatedThenFull)
-    task, step = buildStep(
-        url, tmp_path, fileSize=SpecialFileSize.UNKNOWN, subworkerCount=1, canUseRangeRequests=False,
-    )
-
-    async with asyncio.timeout(3):
-        await runStep(step)
-
-    assert attempts == 2
-    assert step.fileSize == len(content)
-    assert task.fileSize == len(content)
-    assert (tmp_path / "test.bin").read_bytes() == content
-
-
-async def test_single_stream_rejects_silent_short_read(tmp_path, monkeypatch):
-    content = buildFileContent(1000)
-    attempts = 0
-    realSleep = asyncio.sleep
-
-    async def fastSleep(delay: float) -> None:
-        await realSleep(0.05 if delay >= 5 else delay)
-
-    def buildFakeResponse(body: bytes):
-        headers = {
-            "content-length": str(len(content)).encode(),
-            "content-type": b"application/octet-stream",
-        }
-
-        async def stream():
-            yield body
-
-        return SimpleNamespace(
-            status=SimpleNamespace(as_int=lambda: 200),
-            headers=SimpleNamespace(
-                contains_key=lambda key: key.lower() in headers,
-                get=lambda key: headers.get(key.lower()),
-            ),
-            url="http://fake/file.bin",
-            stream=stream,
-            close=lambda: None,
-        )
-
-    async def fakeGet(url: str, headers: dict | None = None):
-        nonlocal attempts
-        attempts += 1
-        return buildFakeResponse(content[:300] if attempts == 1 else content)
-
-    monkeypatch.setattr("features.http_pack.task.asyncio.sleep", fastSleep)
-    monkeypatch.setattr(
-        "features.http_pack.task.buildClient",
-        lambda **kwargs: SimpleNamespace(get=fakeGet, close=lambda: None),
-    )
-
-    task, step = buildStep(
-        "http://fake/file.bin", tmp_path,
-        fileSize=SpecialFileSize.UNKNOWN, subworkerCount=1, canUseRangeRequests=False,
-    )
-
-    async with asyncio.timeout(3):
-        await runStep(step)
-
-    assert attempts == 2
-    assert step.fileSize == len(content)
-    assert task.fileSize == len(content)
     assert (tmp_path / "test.bin").read_bytes() == content
 
 
@@ -678,3 +614,330 @@ async def test_run_allows_expected_html_or_attachment(startServer, tmp_path, nam
 
     assert task.status == TaskStatus.COMPLETED
     assert (tmp_path / name).read_bytes() == body
+
+
+async def test_run_exits_subworker_absorbed_during_write(startServer, tmp_path, monkeypatch):
+    from app.platform.file_writer import FileWriter
+    from features.http_pack import task as httpTaskModule
+
+    content = buildFileContent(20_000)
+    midpoint = len(content) // 2
+    rightWriting = asyncio.Event()
+    leftAbsorbed = asyncio.Event()
+
+    class CoordinatedWriter(FileWriter):
+
+        async def write(self, offset: int, data) -> None:
+            if offset == midpoint and not rightWriting.is_set():
+                rightWriting.set()
+                await leftAbsorbed.wait()
+            await super().write(offset, data)
+            if offset < midpoint <= offset + len(data):
+                leftAbsorbed.set()
+
+    async def chunkedRange(request: web.Request) -> web.StreamResponse:
+        first, _, last = request.headers.get("Range", f"bytes=0-{len(content) - 1}").removeprefix("bytes=").partition("-")
+        start, end = int(first), int(last) if last else len(content) - 1
+        headers = {"Content-Range": f"bytes {start}-{end}/{len(content)}"} if "Range" in request.headers else {}
+        response = web.StreamResponse(status=206 if headers else 200, headers=headers)
+        response.content_length = end - start + 1
+        await response.prepare(request)
+        if start == 0:
+            await rightWriting.wait()
+        for offset in range(start, end + 1, 4096):
+            await response.write(content[offset:min(offset + 4096, end + 1)])
+            await asyncio.sleep(0)
+        return response
+
+    monkeypatch.setattr(httpTaskModule, "FileWriter", CoordinatedWriter)
+    url = await startServer(chunkedRange)
+    task, step = buildStep(url, tmp_path, fileSize=len(content), subworkerCount=2)
+
+    async with asyncio.timeout(3):
+        await runStep(step)
+
+    assert (tmp_path / "test.bin").read_bytes() == content
+
+
+async def test_run_keeps_progress_and_pausable_when_tail_subworker_gets_200(startServer, tmp_path):
+    size = 2_000_000
+    content = buildFileContent(size)
+    fullGets = 0
+    slowHalfStarted = asyncio.Event()
+
+    async def tailReturns200(request: web.Request) -> web.StreamResponse:
+        nonlocal fullGets
+        if "Range" not in request.headers:
+            fullGets += 1
+            response = web.StreamResponse(status=200, headers={"Content-Length": str(size)})
+            await response.prepare(request)
+            await slowHalfStarted.wait()
+            await response.write(content)
+            return response
+        if request.headers["Range"] != f"bytes={size // 2}-{size - 1}":
+            return web.Response(status=200, body=content, headers={"Content-Length": str(size)})
+        response = web.StreamResponse(status=206, headers={
+            "Content-Range": f"bytes {size // 2}-{size - 1}/{size}", "Content-Length": str(size // 2)})
+        await response.prepare(request)
+        for offset in range(size // 2, size, 65536):
+            await response.write(content[offset:min(offset + 65536, size)])
+            await asyncio.sleep(0.05)
+            slowHalfStarted.set()
+        return response
+
+    url = await startServer(tailReturns200)
+    task, step = buildStep(url, tmp_path, fileSize=size, subworkerCount=2)
+
+    await runStep(step)
+
+    assert (tmp_path / "test.bin").read_bytes() == content
+    assert task.canPause is True
+    assert fullGets == 1
+
+
+@pytest.mark.parametrize("lateStatus", [200, 403])
+async def test_run_ignores_error_from_subworker_absorbed_in_flight(startServer, tmp_path, lateStatus):
+    content = buildFileContent(20_000)
+    fullBody = buildFullBodyHandler(content)
+
+    async def lateResponse(request: web.Request) -> web.StreamResponse:
+        if "Range" not in request.headers:
+            return await fullBody(request)
+        await asyncio.sleep(0.3)
+        if lateStatus == 200:
+            return web.Response(status=200, body=content, headers={"Content-Length": str(len(content))})
+        return web.Response(status=lateStatus, text="Forbidden")
+
+    url = await startServer(lateResponse)
+    task, step = buildStep(url, tmp_path, fileSize=len(content), subworkerCount=2)
+
+    async with asyncio.timeout(3):
+        await runStep(step)
+
+    assert (tmp_path / "test.bin").read_bytes() == content
+    assert task.canPause is True
+
+
+async def test_run_retries_and_preserves_progress_when_active_subworker_gets_200(startServer, tmp_path):
+    content = buildFileContent(20_000)
+    rangeAttempts = 0
+    secondHalfReceived = asyncio.Event()
+
+    async def glitchOnce(request: web.Request) -> web.StreamResponse:
+        nonlocal rangeAttempts
+        if "Range" not in request.headers:
+            response = web.StreamResponse(status=200, headers={"Content-Length": str(len(content))})
+            await response.prepare(request)
+            await secondHalfReceived.wait()
+            await response.write(content)
+            return response
+        rangeAttempts += 1
+        first, _, last = request.headers["Range"].removeprefix("bytes=").partition("-")
+        start, end = int(first), int(last) if last else len(content) - 1
+        if rangeAttempts == 1:
+            response = web.StreamResponse(status=206, headers={
+                "Content-Range": f"bytes {start}-{end}/{len(content)}",
+                "Content-Length": str(end - start + 1),
+            })
+            await response.prepare(request)
+            await response.write(content[start:start + 4096])
+            await asyncio.sleep(0.05)
+            secondHalfReceived.set()
+            request.transport.close()
+            return response
+        if rangeAttempts == 2:
+            return web.Response(status=200, body=content, headers={"Content-Length": str(len(content))})
+        return await buildRangeHandler(content)(request)
+
+    url = await startServer(glitchOnce)
+    task, step = buildStep(url, tmp_path, fileSize=len(content), subworkerCount=2)
+
+    await runStep(step)
+
+    assert (tmp_path / "test.bin").read_bytes() == content
+    assert task.canPause is True
+    assert rangeAttempts == 3
+
+
+async def test_resume_fails_keeping_record_when_server_returns_200(startServer, tmp_path):
+    content = buildFileContent(1000)
+    url = await startServer(buildFullBodyHandler(content))
+    path = tmp_path / "test.bin"
+    path.write_bytes(content[:700] + bytes(300))
+    createRecord(path, (0, 500, 499), (500, 700, 999))
+    task, step = buildStep(url, tmp_path, fileSize=1000, subworkerCount=2)
+
+    with pytest.raises(TaskError, match="范围响应"):
+        await runStep(step)
+
+    assert task.canPause is True
+    assert Path(f"{path}.ghd").exists()
+    assert path.read_bytes()[:700] == content[:700]
+
+
+async def test_run_keeps_progress_on_unknown_size_range_when_reconnect_gets_200(startServer, tmp_path):
+    content = buildFileContent(10_000)
+    attempts = 0
+
+    async def unknownSizeWith200Glitch(request: web.Request) -> web.StreamResponse:
+        nonlocal attempts
+        attempts += 1
+        first = int(request.headers["Range"].removeprefix("bytes=").partition("-")[0])
+        if attempts == 1:
+            response = web.StreamResponse(status=206, headers={"Content-Range": f"bytes {first}-{len(content) - 1}/*"})
+            response.content_length = len(content) - first
+            await response.prepare(request)
+            await response.write(content[first:first + 4000])
+            request.transport.close()
+            return response
+        if attempts == 2:
+            return web.Response(status=200, body=content, headers={"Content-Length": str(len(content))})
+        body = content[first:]
+        return web.Response(
+            status=206,
+            body=body,
+            headers={"Content-Range": f"bytes {first}-{len(content) - 1}/*", "Content-Length": str(len(body))},
+        )
+
+    url = await startServer(unknownSizeWith200Glitch)
+    task, step = buildStep(url, tmp_path, fileSize=SpecialFileSize.UNKNOWN, subworkerCount=1)
+
+    await runStep(step)
+
+    assert (tmp_path / "test.bin").read_bytes() == content
+    assert task.canPause is True
+    assert attempts == 3
+
+
+async def test_resume_keeps_record_when_first_subworker_is_empty_and_gets_200(startServer, tmp_path):
+    content = buildFileContent(1000)
+    url = await startServer(buildFullBodyHandler(content))
+    path = tmp_path / "test.bin"
+    path.write_bytes(bytes(500) + content[500:800] + bytes(200))
+    createRecord(path, (0, 0, 499), (500, 800, 999))
+    task, step = buildStep(url, tmp_path, fileSize=1000, subworkerCount=2)
+
+    with pytest.raises(TaskError, match="范围响应"):
+        await runStep(step)
+
+    assert task.canPause is True
+    assert Path(f"{path}.ghd").exists()
+    assert path.read_bytes()[500:800] == content[500:800]
+
+
+async def test_run_range_step_does_not_fall_back_to_full_file_on_200(startServer, tmp_path):
+    content = buildFileContent(1000)
+    url = await startServer(buildFullBodyHandler(content))
+    step = HttpTaskStep(stepIndex=0, url=url, fileSize=300, httpByteOffset=200,
+                        subworkerCount=2, canUseRangeRequests=True, clientProfile="raw")
+    task = Task(name="test.bin", url=url, packId="zip", outputFolder=tmp_path, fileSize=300, steps=[step])
+    task.setStatus(TaskStatus.RUNNING)
+
+    with pytest.raises(TaskError, match="范围响应"):
+        await runStep(step)
+
+    assert step.canUseRangeRequests is True
+
+
+async def test_run_single_byte_range_step_reads_only_one_byte(startServer, tmp_path):
+    content = buildFileContent(1000)
+    url = await startServer(buildRangeHandler(content))
+    step = HttpTaskStep(stepIndex=0, url=url, fileSize=1, httpByteOffset=500,
+                        subworkerCount=1, canUseRangeRequests=True, clientProfile="raw")
+    task = Task(name="test.bin", url=url, packId="zip", outputFolder=tmp_path, fileSize=1, steps=[step])
+    task.setStatus(TaskStatus.RUNNING)
+
+    await runStep(step)
+
+    assert (tmp_path / "test.bin").read_bytes() == content[500:501]
+
+
+async def test_run_matches_emulation_from_header_user_agent(config, startServer, tmp_path):
+    content = buildFileContent(500)
+    seen: dict[str, str] = {}
+
+    async def recording(request: web.Request) -> web.StreamResponse:
+        seen.update({k.lower(): v for k, v in request.headers.items()})
+        return await buildRangeHandler(content)(request)
+
+    url = await startServer(recording)
+    chromeUa = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+    )
+    step = HttpTaskStep(
+        stepIndex=0, url=url, fileSize=500, subworkerCount=1,
+        canUseRangeRequests=True, headers={"user-agent": chromeUa},
+    )
+    task = HttpTask(name="test.bin", url=url, outputFolder=tmp_path, fileSize=500, steps=[step])
+    task.setStatus(TaskStatus.RUNNING)
+
+    await runStep(step)
+
+    assert (tmp_path / "test.bin").read_bytes() == content
+    assert seen["user-agent"] == chromeUa
+    assert '"Google Chrome";v="140"' in seen.get("sec-ch-ua", "")
+
+
+@pytest.mark.parametrize("clientProfile", ["raw", ""])
+async def test_run_overrides_browser_headers_when_user_agent_is_set(config, startServer, tmp_path, clientProfile):
+    content = buildFileContent(500)
+    seen: dict[str, str] = {}
+
+    async def recording(request: web.Request) -> web.StreamResponse:
+        seen.update({k.lower(): v for k, v in request.headers.items()})
+        return await buildRangeHandler(content)(request)
+
+    url = await startServer(recording)
+    step = HttpTaskStep(
+        stepIndex=0, url=url, fileSize=500, subworkerCount=1, canUseRangeRequests=True,
+        clientProfile=clientProfile, userAgent="pan.baidu.com",
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140.0.0.0 Safari/537.36",
+            "sec-ch-ua": '"Google Chrome";v="140"',
+            "sec-ch-ua-mobile": "?0",
+            "cookie": "sid=abc",
+            "referer": "https://pan.baidu.com/",
+        },
+    )
+    task = HttpTask(name="test.bin", url=url, outputFolder=tmp_path, fileSize=500, steps=[step])
+    task.setStatus(TaskStatus.RUNNING)
+
+    await runStep(step)
+
+    assert (tmp_path / "test.bin").read_bytes() == content
+    assert seen["user-agent"] == "pan.baidu.com"
+    assert not any(k.startswith("sec-ch-ua") for k in seen)
+    assert seen["cookie"] == "sid=abc"
+    assert seen["referer"] == "https://pan.baidu.com/"
+
+
+async def test_run_strips_browser_ua_and_client_hints_when_profile_is_explicit(config, startServer, tmp_path):
+    content = buildFileContent(500)
+    seen: dict[str, str] = {}
+
+    async def recording(request: web.Request) -> web.StreamResponse:
+        seen.update({k.lower(): v for k, v in request.headers.items()})
+        return await buildRangeHandler(content)(request)
+
+    url = await startServer(recording)
+    step = HttpTaskStep(
+        stepIndex=0, url=url, fileSize=500, subworkerCount=1, canUseRangeRequests=True,
+        clientProfile="firefox",
+        headers={
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140.0.0.0 Safari/537.36",
+            "sec-ch-ua": '"Google Chrome";v="140"',
+            "cookie": "sid=abc",
+            "referer": "https://origin.example/",
+        },
+    )
+    task = HttpTask(name="test.bin", url=url, outputFolder=tmp_path, fileSize=500, steps=[step])
+    task.setStatus(TaskStatus.RUNNING)
+
+    await runStep(step)
+
+    assert (tmp_path / "test.bin").read_bytes() == content
+    assert "Firefox/" in seen["user-agent"]
+    assert not any(k.startswith("sec-ch-ua") for k in seen)
+    assert seen["cookie"] == "sid=abc"
+    assert seen["referer"] == "https://origin.example/"

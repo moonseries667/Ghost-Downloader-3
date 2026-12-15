@@ -1,6 +1,6 @@
 [project]
 name = "ghost-downloader-3"
-version = "4.5.1"
+version = "4.6.6"
 description = "The only downloader you need."
 readme = "README.md"
 requires-python = ">=3.13"
@@ -9,11 +9,9 @@ dependencies = [
     "desktop-notifier>=6.2.0",
     "libtorrent>=2.1.1",
     "loguru>=0.7.3",
-    "m3u8>=6.0.0",
-    "mpegdash>=0.4.1",
-    "nuitka>=4.3.5",
+    "nuitka>=4.4.1",
     "pyside6~=6.10.3",
-    "pyside6-fluent-widgets>=1.11.3.1",
+    "pyside6-fluent-widgets>=1.11.3.6",
     "qrcode>=8.2",
     "websockets>=14",
     "wreq>=0.12.0",
@@ -22,7 +20,7 @@ dependencies = [
     "uvloop>=0.22.1; sys_platform != 'win32'",
     "pyobjc-framework-Cocoa>=10.0; sys_platform == 'darwin'",
     "pyobjc-framework-Quartz>=10.0; sys_platform == 'darwin'",
-    "certifi>=2026.10.19",
+    "certifi>=2026.11.20",
     "winrt-runtime < 4; sys_platform == 'win32'",
 ]
 
@@ -58,4 +56,4 @@ override-dependencies = [
 ]
 
 [tool.uv.sources]
-pyside6-fluent-widgets = { git = "https://github.com/XiaoYouChR/PyQt-Fluent-Widgets.git", tag = "v1.11.3.1" }
+pyside6-fluent-widgets = { git = "https://github.com/XiaoYouChR/PyQt-Fluent-Widgets.git", tag = "v1.11.3.6" }

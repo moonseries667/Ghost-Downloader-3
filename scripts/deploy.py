@@ -17,12 +17,16 @@ MACOS_DOCUMENT_TYPES = [
     {"name": "种子文件", "extensions": ["torrent"], "icon": "torrent"},
     {"name": "M3U8 播放列表", "extensions": ["m3u8", "m3u"], "icon": "m3u8"},
     {"name": "DASH 清单", "extensions": ["mpd"], "icon": "m3u8"},
+    {"name": "Smooth Streaming 清单", "extensions": ["ismc"], "icon": "m3u8"},
 ]
 
 EXCLUDED_PACKS = {"jack_yao"}
 
 PLATFORM_INCLUDE_PACKAGES = {
     "win32": ["winrt"],
+}
+PLATFORM_INCLUDE_MODULES = {
+    "win32": ["app.platform._sysio"],
 }
 # 应用不读 PDF 图像，也不需要虚拟键盘。只排除插件时 Nuitka 仍可能带入其依赖库，所以成对排除。
 PLATFORM_EXCLUDED_DLLS = {
@@ -45,6 +49,7 @@ EXTRA_INCLUDE_MODULES = [
     "http.cookiejar",
     "http.cookies",
     "http.server",
+    "optparse",
     "urllib.error",
     "urllib.response",
     "xml.etree.ElementTree",
@@ -72,9 +77,10 @@ def isModule(dotted: str) -> bool:
         base = REPO / Path(*dotted.split("."))
         return base.with_suffix(".py").is_file() or (base / "__init__.py").is_file()
     try:
-        return importlib.util.find_spec(dotted) is not None
+        spec = importlib.util.find_spec(dotted)
     except (ModuleNotFoundError, ValueError):
         return False
+    return spec is not None and spec.origin not in ("built-in", "frozen")
 
 
 def findImports(files: Iterable[Path], ignoredTopLevels: Iterable[str] = ()) -> set[str]:
@@ -89,12 +95,12 @@ def findImports(files: Iterable[Path], ignoredTopLevels: Iterable[str] = ()) -> 
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     top = alias.name.split(".")[0]
-                    if top and top not in sys.stdlib_module_names and top not in ignored and isModule(alias.name):
+                    if top and top not in ignored and isModule(alias.name):
                         modules.add(alias.name)
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 module = node.module
                 top = module.split(".")[0]
-                if not top or top in sys.stdlib_module_names or top in ignored:
+                if not top or top in ignored:
                     continue
                 if isModule(module):
                     modules.add(module)
@@ -159,13 +165,14 @@ def findIncludes() -> tuple[list[str], list[str]]:
     internalPackages = {featuresDir.name} | {item.name for item in featuresDir.iterdir() if item.is_dir()}
     ignoredTopLevels = internalPackages | {"qfluentwidgets"}
 
-    # FeaturePack 第三方依赖按导入模块走 --include-module，由 Nuitka 做传递闭包，避免整包带入 tests 等子包
+    # FeaturePack 依赖按导入模块走 --include-module，由 Nuitka 做传递闭包，避免整包带入 tests 等子包
     featureModules = findImports(featureFiles, ignoredTopLevels)
     appModules = findImports(appFiles, ignoredTopLevels)
     qfwModules = findQfwModules([*appFiles, *featureFiles], PACKAGE_EXPORTS)
 
     packages = sorted(PLATFORM_INCLUDE_PACKAGES.get(sys.platform, []))
-    modules = sorted((featureModules - appModules) | set(EXTRA_INCLUDE_MODULES) | qfwModules)
+    platformModules = set(PLATFORM_INCLUDE_MODULES.get(sys.platform, []))
+    modules = sorted((featureModules - appModules) | set(EXTRA_INCLUDE_MODULES) | platformModules | qfwModules)
     return packages, modules
 
 
@@ -324,6 +331,15 @@ def patchInfoPlist() -> None:
 
 def main() -> int:
     os.chdir(REPO)
+
+    if sys.platform == "win32":
+        from scripts.build_sysio import buildSysio
+
+        buildSysio()
+        importlib.invalidate_caches()
+        spec = importlib.util.find_spec("app.platform._sysio")
+        if spec is None or not spec.origin or not spec.origin.endswith(".pyd"):
+            raise RuntimeError("app.platform._sysio .pyd extension was not built")
 
     args = buildArgs()
     command = ' '.join(args)

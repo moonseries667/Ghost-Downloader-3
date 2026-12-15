@@ -1,17 +1,19 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Hashable, Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING
+from operator import attrgetter
+from typing import TYPE_CHECKING, Generic, TypeVar
 
-from PySide6.QtCore import QFileInfo, Qt, QTimer
+from PySide6.QtCore import QFileInfo, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QTextOption
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QFileIconProvider, QFrame, QHBoxLayout,
-    QHeaderView, QSizePolicy, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
+    QApplication, QFileIconProvider, QFrame, QHBoxLayout,
+    QSizePolicy, QStackedWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import (
     CaptionLabel, FluentIcon, ImageLabel, InfoBar, InfoBarIcon, InfoBarPosition, LineEdit, ProgressBar,
-    SimpleCardWidget, StrongBodyLabel, SubtitleLabel, TableWidget, ToolTipFilter,
+    SegmentedWidget, SimpleCardWidget, StrongBodyLabel, SubtitleLabel, ToolTipFilter,
     TransparentToolButton, isDarkTheme, setFont,
 )
 from qfluentwidgets.components.dialog_box.mask_dialog_base import MaskDialogBase
@@ -19,15 +21,18 @@ from qfluentwidgets.components.widgets.menu import TextEditMenu
 
 from app.checksum import matchChecksum
 from app.config.cfg import cfg
-from app.format import toReadableSize, toReadableTime
-from app.i18n import toLocalizedError
+from app.format import toReadableSize
+from app.i18n import toDurationText, toLocalizedError
 from app.models.task import TaskStatus
 from app.platform.desktop import revealInFolder
 from app.view.components.category_settings import toCategoryName
 from app.view.components.scroll_area import FastScrollArea
+from app.view.components.table_view import TableColumn, TableModel, TableView
 
 if TYPE_CHECKING:
     from app.models.task import Task
+
+T = TypeVar("T")
 
 DRAWER_WIDTH = 592
 CAPTION_WIDTH = 88
@@ -48,7 +53,9 @@ class SelectableText(QTextEdit):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setReadOnly(True)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        policy = QSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setWordWrapMode(QTextOption.WrapMode.WrapAnywhere)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -63,18 +70,29 @@ class SelectableText(QTextEdit):
     def setText(self, text: str) -> None:
         if text != self.toPlainText():
             self.setPlainText(text)
-            self._refreshHeight()
+            self.updateGeometry()
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        # 用 Qt 原生 heightForWidth 在首遍布局即算出真实换行高度，避免开场动画截图后二次跳变
+        frame = self.frameWidth() * 2
+        document = self.document()
+        document.setTextWidth(max(1, width - frame))
+        return document.size().toSize().height() + frame
+
+    def sizeHint(self) -> QSize:
+        width = self.viewport().width() or self.width() or 200
+        return QSize(width, self.heightForWidth(width))
+
+    def minimumSizeHint(self) -> QSize:
+        return self.sizeHint()
 
     def resizeEvent(self, e) -> None:
         super().resizeEvent(e)
         if e.size().width() != e.oldSize().width():
-            self._refreshHeight()
-
-    def _refreshHeight(self) -> None:
-        # 当场排版，开场截图才不会截到排了一半的文字
-        document = self.document()
-        document.setTextWidth(self.viewport().width())
-        self.setFixedHeight(document.size().toSize().height())
+            self.document().setTextWidth(self.viewport().width())
 
     def contextMenuEvent(self, e) -> None:
         TextEditMenu(self).exec(e.globalPos())
@@ -159,6 +177,8 @@ class HeaderCard(QWidget):
 
     def _initWidget(self) -> None:
         setFont(self.nameText, 20, QFont.Weight.DemiBold)
+        self.nameText.setText(self._task.name)
+        self.refreshIcon()
 
     def _initLayout(self) -> None:
         textLayout = QVBoxLayout()
@@ -173,31 +193,34 @@ class HeaderCard(QWidget):
         layout.addWidget(self.iconLabel, 0, Qt.AlignmentFlag.AlignTop)
         layout.addLayout(textLayout, 1)
 
-    def refresh(self) -> None:
-        task = self._task
-        self.nameText.setText(task.name)
-        self.iconLabel.setPixmap(QFileIconProvider().icon(QFileInfo(task.outputPath)).pixmap(48, 48))
+    def refreshIcon(self) -> None:
+        self.iconLabel.setPixmap(QFileIconProvider().icon(QFileInfo(self._task.outputPath)).pixmap(48, 48))
         self.iconLabel.setFixedSize(48, 48)
-        progress, speed, received = task.currentSnapshot()
-        self.progressBar.setVisible(task.status != TaskStatus.COMPLETED and task.fileSize > 0)
+
+    def refresh(self) -> None:
+        progress, speed, received = self._task.currentSnapshot()
+        self.progressBar.setVisible(self._task.status != TaskStatus.COMPLETED and self._task.fileSize > 0)
         self.progressBar.setValue(int(progress))
-        self.progressBar.setError(task.status == TaskStatus.FAILED)
+        self.progressBar.setError(self._task.status == TaskStatus.FAILED)
         self.statusLabel.setText(self._toStatusText(speed, received))
 
     def _toStatusText(self, speed: int, received: int) -> str:
-        task = self._task
-        if task.status == TaskStatus.RUNNING:
-            parts = [f"{toReadableSize(speed)}/s"]
-            if task.fileSize > 0:
-                parts.append(f"{toReadableSize(received)} / {toReadableSize(task.fileSize)}")
-                if speed > 0:
-                    parts.append(toReadableTime(int((task.fileSize - received) / speed)))
-            return " · ".join(parts)
-        if task.status == TaskStatus.COMPLETED:
-            return self.tr("做种中") if task.isSeeding else self.tr("已完成")
-        if task.status == TaskStatus.FAILED:
+        if self._task.status == TaskStatus.RUNNING:
+            if self._task.fileSize > 0 and speed > 0:
+                remaining = toDurationText(int((self._task.fileSize - received) / speed))
+                return self.tr("速度 {0}/s，已下载 {1} / {2}，剩余 {3}").format(
+                    toReadableSize(speed), toReadableSize(received), toReadableSize(self._task.fileSize), remaining)
+            if self._task.fileSize > 0:
+                return self.tr("正在计算速度，已下载 {0} / {1}").format(
+                    toReadableSize(received), toReadableSize(self._task.fileSize))
+            if speed > 0:
+                return self.tr("速度 {0}/s，已下载 {1}").format(toReadableSize(speed), toReadableSize(received))
+            return self.tr("正在计算速度，已下载 {0}").format(toReadableSize(received))
+        if self._task.status == TaskStatus.COMPLETED:
+            return self.tr("做种中") if self._task.isSeeding else self.tr("已完成")
+        if self._task.status == TaskStatus.FAILED:
             return self.tr("失败")
-        if task.status == TaskStatus.PAUSED:
+        if self._task.status == TaskStatus.PAUSED:
             return self.tr("已暂停")
         return self.tr("等待中")
 
@@ -218,33 +241,32 @@ class InfoCard(DetailCard):
 
     def _initWidget(self) -> None:
         self.urlRow.addCopyButton()
+        self.urlRow.setValue(self._task.url)
         self.pathRow.addCopyButton()
         self.pathRow.addButton(FluentIcon.FOLDER, self.tr("在文件夹中显示"),
                                lambda: revealInFolder(self._task.outputPath))
+        self.pathRow.setValue(self._task.outputPath)
+        category = self._categoryService.categoryById(self._task.category) if self._task.category else None
+        self.categoryRow.setVisible(cfg.isCategoryEnabled.value)
+        self.categoryRow.setValue(toCategoryName(category) if category else self.tr("未分类"))
+        self.createdRow.setValue(toTimeText(self._task.createdAt))
 
     def _initLayout(self) -> None:
         for row in (self.urlRow, self.pathRow, self.sizeRow, self.categoryRow, self.createdRow, self.completedRow):
             self.bodyLayout.addWidget(row)
 
     def refresh(self) -> None:
-        task = self._task
-        self.urlRow.setValue(task.url)
-        self.pathRow.setValue(task.outputPath)
-        self.sizeRow.setVisible(task.fileSize > 0)
-        self.sizeRow.setValue(toReadableSize(task.fileSize))
-        category = self._categoryService.categoryById(task.category) if task.category else None
-        self.categoryRow.setVisible(cfg.isCategoryEnabled.value)
-        self.categoryRow.setValue(toCategoryName(category) if category else self.tr("未分类"))
-        self.createdRow.setValue(toTimeText(task.createdAt))
-        self.completedRow.setVisible(bool(task.completedAt))
-        self.completedRow.setValue(toTimeText(task.completedAt) if task.completedAt else "")
+        self.sizeRow.setVisible(self._task.fileSize > 0)
+        self.sizeRow.setValue(toReadableSize(self._task.fileSize))
+        self.completedRow.setVisible(bool(self._task.completedAt))
+        self.completedRow.setValue(toTimeText(self._task.completedAt) if self._task.completedAt else "")
 
 
 class ChecksumCard(DetailCard):
     def __init__(self, task: Task, parent=None):
         super().__init__(self.tr("校验值"), parent)
         self._task = task
-        self._shownChecksums: dict[str, str] = {}
+        self._shownChecksums: dict[str, str] | None = None
         self.rowsLayout = QVBoxLayout()
         self.compareLabel = CaptionLabel(self.tr("比对"), self.card)
         self.expectedEdit = LineEdit(self.card)
@@ -278,14 +300,13 @@ class ChecksumCard(DetailCard):
         self.pasteButton.clicked.connect(self._onPasteClicked)
 
     def refresh(self) -> None:
-        task = self._task
-        self.setVisible(bool(task.checksums) and not (task.files and len(task.files) > 1))
-        if task.checksums == self._shownChecksums:
+        self.setVisible(bool(self._task.checksums))
+        if self._shownChecksums == self._task.checksums:
             return
-        self._shownChecksums = dict(task.checksums)
+        self._shownChecksums = dict(self._task.checksums)
         while self.rowsLayout.count():
             self.rowsLayout.takeAt(0).widget().deleteLater()
-        for algorithm, value in sorted(task.checksums.items()):
+        for algorithm, value in sorted(self._task.checksums.items()):
             row = InfoRow(algorithm.upper(), self.card)
             row.setValue(value)
             row.addCopyButton()
@@ -312,7 +333,6 @@ class ErrorBar(QWidget):
     def __init__(self, task: Task, parent=None):
         super().__init__(parent)
         self._task = task
-        self._shownText = ""
         self.bar: InfoBar | None = None
         self.vBoxLayout = QVBoxLayout(self)
         self.vBoxLayout.setContentsMargins(0, 0, 0, 0)
@@ -321,9 +341,6 @@ class ErrorBar(QWidget):
         error = self._task.lastError if self._task.status == TaskStatus.FAILED else None
         text = toLocalizedError(error) if error is not None else ""
         self.setVisible(bool(text))
-        if text == self._shownText:
-            return
-        self._shownText = text
         if self.bar is not None:
             self.bar.deleteLater()
             self.bar = None
@@ -347,55 +364,96 @@ class ErrorBar(QWidget):
             self.bar.setFixedWidth(self.width())
 
 
-class DetailTable(TableWidget):
-    def __init__(self, headers: list[str], stretchColumns: tuple[int, ...] = (0,),
-                 elideMode: Qt.TextElideMode = Qt.TextElideMode.ElideRight, parent=None):
+def toFileSortKey(file) -> float:
+    if not file.selected:
+        return -2.0
+    if file.completed:
+        return 2.0
+    return file.downloadedBytes / file.size if file.size > 0 else -1.0
+
+
+class DetailTab(QWidget):
+    def __init__(self, title: str, parent=None):
         super().__init__(parent)
-        self.setColumnCount(len(headers))
-        self.setHorizontalHeaderLabels(headers)
-        self.verticalHeader().hide()
-        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        header = self.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        for column in stretchColumns:
-            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
-        self.setTextElideMode(elideMode)
-        self.setWordWrap(False)
-
-    def setRows(self, rows: list[tuple[str, ...]], toolTips: list[str] | None = None) -> None:
-        self.setRowCount(len(rows))
-        for row, values in enumerate(rows):
-            for column, text in enumerate(values):
-                item = self.item(row, column)
-                if item is None:
-                    item = QTableWidgetItem()
-                    self.setItem(row, column, item)
-                item.setText(text)
-                item.setToolTip(toolTips[row] if toolTips else text)
-        self.setFixedHeight(self.horizontalHeader().height() + self.verticalHeader().length() + 2 * self.frameWidth())
-
-
-class FileListCard(DetailCard):
-    def __init__(self, task: Task, parent=None):
-        super().__init__(self.tr("文件"), parent)
-        self._task = task
-        self._lastStatus: TaskStatus | None = None
-        self.table = DetailTable([self.tr("文件"), self.tr("大小"), self.tr("状态")], parent=self.card)
-        self.bodyLayout.setContentsMargins(0, 0, 0, 0)
-        self.bodyLayout.addWidget(self.table)
+        self.title = title
 
     def refresh(self) -> None:
-        task = self._task
-        files = task.files or []
-        self.setVisible(len(files) > 1)
-        if len(files) <= 1 or (task.status == self._lastStatus and task.status != TaskStatus.RUNNING):
+        pass
+
+
+class TableTab(DetailTab, Generic[T]):
+    def __init__(
+        self,
+        title: str,
+        columns: Sequence[TableColumn[T]],
+        *,
+        rowKey: Callable[[T], Hashable] | None = None,
+        toolTip: Callable[[T], str] | None = None,
+        elideMode: Qt.TextElideMode = Qt.TextElideMode.ElideRight,
+        defaultSort: tuple[int, Qt.SortOrder] | None = None,
+        idleText: str = "",
+        parent=None,
+    ):
+        super().__init__(title, parent)
+        self.model = TableModel(columns, rowKey=rowKey, toolTip=toolTip, parent=self)
+        self.table = TableView(self)
+        self.idleLabel = CaptionLabel(idleText, self)
+        self._elideMode = elideMode
+        self._defaultSort = defaultSort
+        self._initWidget()
+        self._initLayout()
+
+    def _initWidget(self) -> None:
+        self.table.setModel(self.model)
+        self.table.setTextElideMode(self._elideMode)
+        self.table.setBorderVisible(True)
+        self.table.setBorderRadius(8)
+        if self._defaultSort is not None:
+            column, order = self._defaultSort
+            self.table.sortByColumn(column, order)
+        self.table.hide()
+        self.idleLabel.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.idleLabel.setTextColor(QColor(96, 96, 96), QColor(206, 206, 206))
+
+    def _initLayout(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 12, 24, 24)
+        layout.setSpacing(0)
+        layout.addWidget(self.table, 1)
+        layout.addWidget(self.idleLabel, 1)
+
+    def setItems(self, items: Sequence[T]) -> None:
+        hasItems = bool(items)
+        self.table.setVisible(hasItems)
+        self.idleLabel.setVisible(not hasItems)
+        self.model.setItems(items)
+
+
+class FileListCard(TableTab):
+    STATUS_COLUMN = 2
+
+    def __init__(self, task: Task, parent=None):
+        self._task = task
+        self._isLoaded = False
+        super().__init__(
+            self.tr("文件"),
+            [
+                TableColumn(self.tr("文件"), self._task.toDisplayPath, stretch=True),
+                TableColumn(self.tr("大小"), lambda f: toReadableSize(f.size), sortKey=attrgetter("size"), width=88),
+                TableColumn(self.tr("状态"), self._toFileStatusText, sortKey=toFileSortKey, width=80),
+            ],
+            parent=parent,
+        )
+
+    def refresh(self) -> None:
+        files = self._task.files or ()
+        if not self._isLoaded or len(files) != self.model.rowCount():
+            self._isLoaded = True
+            self.setItems(files)
             return
-        self._lastStatus = task.status
-        self.table.setRows([
-            (task.toDisplayPath(file), toReadableSize(file.size), self._toFileStatusText(file)) for file in files
-        ])
+        self.table.refreshVisibleRows()
+        if self.model.sortColumn == self.STATUS_COLUMN:
+            self.model.resort()
 
     def _toFileStatusText(self, file) -> str:
         if not file.selected:
@@ -408,30 +466,41 @@ class FileListCard(DetailCard):
 class TaskDrawer(MaskDialogBase):
     slideEdge = Qt.Edge.RightEdge
 
-    def __init__(self, task: Task, taskService, featureService, categoryService, parent):
+    def __init__(
+        self,
+        task: Task,
+        taskService,
+        categoryService,
+        detailCards: list[DetailCard],
+        detailTabs: list[DetailTab],
+        parent,
+    ):
         super().__init__(parent)
         self._task = task
         self._taskService = taskService
+        self._tabIndexByKey: dict[str, int] = {}
         self.titleLabel = SubtitleLabel(self.tr("任务详情"), self.widget)
         self.closeButton = TransparentToolButton(FluentIcon.CLOSE, self.widget)
-        self.scrollArea = FastScrollArea(self.widget)
+        self.headerCard = HeaderCard(task, self.widget)
+        self.errorBar = ErrorBar(task, self.widget)
+        self.tabBar = SegmentedWidget(self.widget)
+        self.stackedWidget = QStackedWidget(self.widget)
+        self.scrollArea = FastScrollArea(self.stackedWidget)
         self.scrollWidget = QWidget()
-        self.cards: list[QWidget] = [
-            HeaderCard(task, self.scrollWidget),
-            ErrorBar(task, self.scrollWidget),
-            InfoCard(task, categoryService, self.scrollWidget),
-            ChecksumCard(task, self.scrollWidget),
-            FileListCard(task, self.scrollWidget),
-            *featureService.detailCards(task, self.scrollWidget),
+        self.infoCard = InfoCard(task, categoryService, self.scrollWidget)
+        self.checksumCard = ChecksumCard(task, self.scrollWidget)
+        self.detailCards = detailCards
+        self.detailTabs: list[DetailTab] = [
+            *([] if len(task.files or []) <= 1 else [FileListCard(task, self.stackedWidget)]),
+            *detailTabs,
         ]
         self.refreshTimer = QTimer(self)
         self._initWidget()
         self._initLayout()
         self._bind()
-        self._refresh()
+        self._refreshVisible()
 
     def _initWidget(self) -> None:
-        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowModality(Qt.WindowModality.ApplicationModal)
         self.setClosableOnMaskClicked(True)
         self.setMaskColor(QColor(0, 0, 0, 128) if isDarkTheme() else QColor(0, 0, 0, 102))
@@ -440,11 +509,13 @@ class TaskDrawer(MaskDialogBase):
         self.widget.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         background = "rgb(41, 41, 41)" if isDarkTheme() else "rgb(255, 255, 255)"
         self.widget.setStyleSheet(f"#centerWidget {{ background-color: {background}; border: none; }}")
+        self.stackedWidget.setStyleSheet("QStackedWidget { background: transparent; border: none; }")
         self.scrollArea.setWidget(self.scrollWidget)
         self.scrollArea.setWidgetResizable(True)
         self.scrollArea.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scrollArea.enableTransparentBackground()
         self.scrollWidget.setStyleSheet(".QWidget { background: transparent }")
+        self.tabBar.setVisible(bool(self.detailTabs))
         self.refreshTimer.setInterval(1000)
 
     def _initLayout(self) -> None:
@@ -454,28 +525,103 @@ class TaskDrawer(MaskDialogBase):
         titleLayout.addStretch()
         titleLayout.addWidget(self.closeButton)
 
+        topLayout = QVBoxLayout()
+        topLayout.setContentsMargins(24, 8, 24, 0)
+        topLayout.setSpacing(12)
+        topLayout.addWidget(self.headerCard)
+        topLayout.addWidget(self.errorBar)
+        topLayout.addWidget(self.tabBar)
+
         scrollLayout = QVBoxLayout(self.scrollWidget)
         # 扣掉视口给滚动条让出的宽度，和标题栏对齐
-        scrollLayout.setContentsMargins(24, 8, 24 - self.scrollArea.viewportMargins().right(), 24)
+        scrollLayout.setContentsMargins(24, 12, 24 - self.scrollArea.viewportMargins().right(), 24)
         scrollLayout.setSpacing(20)
-        for card in self.cards:
+        for card in (self.infoCard, self.checksumCard, *self.detailCards):
             scrollLayout.addWidget(card)
         scrollLayout.addStretch()
+
+        self.stackedWidget.addWidget(self.scrollArea)
+        self._tabIndexByKey["overview"] = 0
+        self.tabBar.addItem("overview", self.tr("概览"))
+        for i, tab in enumerate(self.detailTabs):
+            key = f"tab_{i}"
+            self._tabIndexByKey[key] = self.stackedWidget.addWidget(tab)
+            self.tabBar.addItem(key, tab.title)
+        # SegmentedItem 默认纵向 Fixed，混排中英文时英文项略矮会导致高亮底块与底部指示条错位
+        for item in self.tabBar.items.values():
+            item.setSizePolicy(item.sizePolicy().horizontalPolicy(), QSizePolicy.Policy.Expanding)
+        self.tabBar.setCurrentItem("overview")
 
         layout = QVBoxLayout(self.widget)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addLayout(titleLayout)
-        layout.addWidget(self.scrollArea, 1)
+        layout.addLayout(topLayout)
+        layout.addWidget(self.stackedWidget, 1)
 
     def _bind(self) -> None:
+        self.finished.connect(self.deleteLater)
         self.closeButton.clicked.connect(self.reject)
-        self.refreshTimer.timeout.connect(self._refresh)
+        self.tabBar.currentItemChanged.connect(self._onTabChanged)
+        self.refreshTimer.timeout.connect(self._onTick)
         self._taskService.taskRemoved.connect(self._onTaskRemoved, owner=self)
+        self._taskService.checksumCompleted.connect(self._onChecksumCompleted, owner=self)
+        for signal in (
+            self._taskService.taskStarted,
+            self._taskService.taskPaused,
+            self._taskService.taskCompleted,
+            self._taskService.taskFailed,
+            self._taskService.seedingStarted,
+            self._taskService.seedingStopped,
+        ):
+            signal.connect(self._onTaskStateChanged, owner=self)
 
-    def _refresh(self) -> None:
-        for card in self.cards:
+    def _activeTab(self) -> DetailTab | None:
+        widget = self.stackedWidget.currentWidget()
+        return widget if isinstance(widget, DetailTab) else None
+
+    def _refreshActiveTab(self, *, isTick: bool = False) -> None:
+        tab = self._activeTab()
+        if tab is not None:
+            tab.refresh()
+            return
+        if not isTick:
+            self.infoCard.refresh()
+            self.checksumCard.refresh()
+        for card in self.detailCards:
             card.refresh()
+
+    def _refreshVisible(self) -> None:
+        self.headerCard.refresh()
+        self.errorBar.refresh()
+        self._refreshActiveTab()
+
+    def _onTick(self) -> None:
+        self.headerCard.refresh()
+        self._refreshActiveTab(isTick=True)
+
+    def _onTabChanged(self, routeKey: str) -> None:
+        self.stackedWidget.setCurrentIndex(self._tabIndexByKey[routeKey])
+        self._refreshActiveTab()
+
+    def _syncTimer(self) -> None:
+        isLive = self.isVisible() and (self._task.status == TaskStatus.RUNNING or self._task.isSeeding)
+        if isLive and not self.refreshTimer.isActive():
+            self.refreshTimer.start()
+        elif not isLive and self.refreshTimer.isActive():
+            self.refreshTimer.stop()
+
+    def _onTaskStateChanged(self, task: Task) -> None:
+        if task is not self._task:
+            return
+        if task.status == TaskStatus.COMPLETED:
+            self.headerCard.refreshIcon()
+        self._refreshVisible()
+        self._syncTimer()
+
+    def _onChecksumCompleted(self, task: Task, _algorithm: str) -> None:
+        if task is self._task and self._activeTab() is None:
+            self.checksumCard.refresh()
 
     def _onTaskRemoved(self, taskId: str) -> None:
         if taskId == self._task.taskId:
@@ -486,7 +632,11 @@ class TaskDrawer(MaskDialogBase):
 
     def showEvent(self, e) -> None:
         super().showEvent(e)
-        self.refreshTimer.start()
+        self._syncTimer()
+
+    def hideEvent(self, e) -> None:
+        super().hideEvent(e)
+        self._syncTimer()
 
     def done(self, code: int) -> None:
         self.refreshTimer.stop()

@@ -1,34 +1,29 @@
 from __future__ import annotations
 
-import asyncio
 import re
+from pathlib import Path
 from dataclasses import replace
 from email.message import Message
 from email.utils import collapse_rfc2231_value
 from mimetypes import guess_extension
-from pathlib import Path
 from time import time_ns
 from typing import TYPE_CHECKING
 from urllib.parse import unquote, urlparse, parse_qs
 
 from loguru import logger
-from wreq import exceptions as wreqExceptions
 
 from app.client import buildClient, toEmulation
 from app.config.cfg import cfg
 from app.i18n import N
 from app.models.pack import FeaturePack, TaskParser
 from app.models.task import (
-    RemoteFile, ResourceTaskOptions, SpecialFileSize, Task, TaskError, TaskOptions,
+    RemoteFile, Task, TaskError, TaskOptions, ResourceTaskOptions, SpecialFileSize,
 )
 from app.platform.filesystem import toSafeFilename
-from .task import (
-    HTML_RESPONSE_ERROR, HTML_SUFFIXES, HttpTask, HttpTaskStep, isHtmlResponse,
-)
+from .task import HTML_RESPONSE_ERROR, HTML_SUFFIXES, HttpTask, HttpTaskStep, isHtmlResponse
 
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QWidget
-    from wreq import Client
     from app.view.cards.task_cards import TaskCard
     from app.view.components.option_cards import OptionCard
 
@@ -42,18 +37,6 @@ DOWNLOADABLE_EXTENSIONS = frozenset({
     ".pdf", ".epub",
     ".apk", ".ipa",
 })
-PROBE_RETRY_ATTEMPTS = 3
-PROBE_RETRY_DELAY = 0.4
-RETRYABLE_PROBE_ERRORS = (
-    OSError,
-    TimeoutError,
-    wreqExceptions.ConnectionError,
-    wreqExceptions.ConnectionResetError,
-    wreqExceptions.ProxyConnectionError,
-    wreqExceptions.TimeoutError,
-    wreqExceptions.TlsError,
-    wreqExceptions.BodyError,
-)
 
 
 def isHtmlUrlPath(url: str) -> bool:
@@ -63,18 +46,21 @@ def isHtmlUrlPath(url: str) -> bool:
 
 async def probe(options: TaskOptions) -> RemoteFile:
     url = options.url
-    headers = dict(options.headers)
     userAgent = options.userAgent
     name = ""
-    emulation = toEmulation(
-        options.clientProfile or cfg.clientProfile.value,
-        options.sourceUserAgent,
+    profile = options.clientProfile or cfg.clientProfile.value
+    sourceUa = (
+        options.sourceUserAgent
+        or next((v for k, v in options.headers.items() if k.lower() == "user-agent"), "")
+    ) if profile == "auto" and not userAgent else ""
+    emulation = toEmulation(profile, sourceUa)
+    client = buildClient(
+        emulation=emulation,
+        headers=options.headers or None,
+        userAgent=userAgent or None,
+        sourceUserAgent=sourceUa,
+        timeout=30,
     )
-
-    def createClient() -> Client:
-        return buildClient(emulation=emulation, userAgent=userAgent or None, timeout=30, readTimeout=30)
-
-    client: Client | None = createClient()
 
     def rangeTotal(h: dict) -> int:
         cr = h.get("content-range", "")
@@ -100,39 +86,21 @@ async def probe(options: TaskOptions) -> RemoteFile:
         return length if length > 0 else SpecialFileSize.UNKNOWN
 
     async def request(rangeValue: str = "") -> tuple[int, dict[str, str], str]:
-        nonlocal client
-        probeHeaders = dict(headers)
-        probeHeaders["accept-encoding"] = "identity"
+        probeHeaders = {"accept-encoding": "identity"}
         if rangeValue:
             probeHeaders["range"] = rangeValue
-
-        for attempt in range(1, PROBE_RETRY_ATTEMPTS + 1):
-            if client is None:
-                client = createClient()
-            try:
-                response = await client.get(url, headers=probeHeaders)
-                try:
-                    status = response.status.as_int()
-                    if status not in {200, 206, 416}:
-                        response.raise_for_status()
-                    return (
-                        status,
-                        {bytes(k).decode().lower(): bytes(v).decode() for k, v in response.headers},
-                        str(response.url),
-                    )
-                finally:
-                    response.close()
-            except RETRYABLE_PROBE_ERRORS as e:
-                if attempt >= PROBE_RETRY_ATTEMPTS:
-                    raise
-                logger.warning(
-                    "探测失败, 准备重试 ({}/{}): {} -> {}",
-                    attempt, PROBE_RETRY_ATTEMPTS, url, repr(e),
-                )
-                client.close()
-                client = None
-                await asyncio.sleep(PROBE_RETRY_DELAY * attempt)
-        raise AssertionError("unreachable")
+        response = await client.get(url, headers=probeHeaders)
+        try:
+            status = response.status.as_int()
+            if status not in {200, 206, 416}:
+                response.raise_for_status()
+            return (
+                status,
+                {bytes(k).decode().lower(): bytes(v).decode() for k, v in response.headers},
+                str(response.url),
+            )
+        finally:
+            response.close()
 
     try:
         statusCode, responseHeaders, finalUrl = await request("bytes=1-1")
@@ -145,6 +113,7 @@ async def probe(options: TaskOptions) -> RemoteFile:
             and not isHtmlUrlPath(url)
         ):
             raise TaskError(HTML_RESPONSE_ERROR)
+
 
         fileSize = rangeTotal(responseHeaders)
         canUseRangeRequests = statusCode == 206 and "content-range" in responseHeaders
@@ -218,8 +187,7 @@ async def probe(options: TaskOptions) -> RemoteFile:
 
         lastModified = responseHeaders.get("last-modified", "")
     finally:
-        if client is not None:
-            client.close()
+        client.close()
 
     return RemoteFile(
         name=name,
@@ -279,16 +247,12 @@ class HttpParser(TaskParser):
         if isinstance(options, ResourceTaskOptions) and options.name:
             if options.size > 0:
                 file = RemoteFile(
-                    name=options.name,
-                    fileSize=options.size,
-                    canUseRangeRequests=options.canUseRangeRequests,
+                    name=options.name, fileSize=options.size, canUseRangeRequests=options.canUseRangeRequests,
                 )
                 return await self.pack.parse(replace(options, file=file))
             if options.size == 0 and not options.canUseRangeRequests:
                 file = RemoteFile(
-                    name=options.name,
-                    fileSize=SpecialFileSize.UNKNOWN,
-                    canUseRangeRequests=False,
+                    name=options.name, fileSize=SpecialFileSize.UNKNOWN, canUseRangeRequests=False,
                 )
                 return await self.pack.parse(replace(options, file=file))
         return await self.pack.parse(replace(options, file=await probe(options)))

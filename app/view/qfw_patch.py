@@ -16,17 +16,6 @@ def resizableEdges(window: QWidget, edges: Qt.Edge) -> Qt.Edge:
     return edges
 
 
-def patchMaskDialogAnimation() -> None:
-    from qfluentwidgets.components.dialog_box.mask_dialog_base import MaskDialogBase
-
-    from app.view.components import dialog_animation
-
-    # 子类设成 Qt.Edge 时，面板从这条边滑入滑出
-    MaskDialogBase.slideEdge = None
-    MaskDialogBase.showEvent = dialog_animation.showEvent
-    MaskDialogBase.done = dialog_animation.done
-
-
 def patchLinuxFrameless() -> None:
     # Wayland 无法获取窗口位置，改在 QWindow 上按窗口内坐标判断边框 #508
     from PySide6.QtCore import QEvent, Qt
@@ -118,3 +107,100 @@ def patchWindowsFrameless() -> None:
         return True, EDGE_HITS[resizableEdges(self, HIT_EDGES[result])]
 
     windows.WindowsFramelessWindowBase.nativeEvent = nativeEvent
+
+
+def patchMacFrameless() -> None:
+    import Cocoa
+    from PySide6.QtCore import QPoint
+    from qframelesswindow.mac import MacFramelessWindowBase
+    from qframelesswindow.utils.mac_utils import getNSWindow
+
+    def observeWindow(window, nsWindow) -> None:
+        window._macObservedWindow = nsWindow
+        window._isMacFullScreen = bool(nsWindow.styleMask() & Cocoa.NSWindowStyleMaskFullScreen)
+        center = Cocoa.NSNotificationCenter.defaultCenter()
+        tokens: list = []
+
+        def onWillEnter(_note) -> None:
+            window._isMacFullScreen = True
+            # 卸载空 NSToolbar，避免全屏时生成 NSToolbarFullScreenWindow 盖住自绘标题栏
+            nsWindow.setToolbar_(None)
+
+        def onDidExit(_note) -> None:
+            window._isMacFullScreen = False
+            window._updateSystemTitleBar()
+
+        def onDidResize(_note) -> None:
+            window._updateSystemButtonRect()
+
+        def onWillClose(_note) -> None:
+            for token in tokens:
+                center.removeObserver_(token)
+            tokens.clear()
+
+        for name, callback in (
+            (Cocoa.NSWindowWillEnterFullScreenNotification, onWillEnter),
+            (Cocoa.NSWindowDidExitFullScreenNotification, onDidExit),
+            (Cocoa.NSWindowDidResizeNotification, onDidResize),
+            (Cocoa.NSWindowWillCloseNotification, onWillClose),
+        ):
+            tokens.append(center.addObserverForName_object_queue_usingBlock_(name, nsWindow, None, callback))
+
+    def _extendTitleBarToClientArea(self) -> None:
+        nsWindow = getNSWindow(self.winId())
+        if nsWindow is None:
+            return
+        self._MacFramelessWindowBase__nsWindow = nsWindow
+        if getattr(self, "_macObservedWindow", None) is not nsWindow:
+            observeWindow(self, nsWindow)
+        mask = nsWindow.styleMask()
+        if not (mask & Cocoa.NSWindowStyleMaskFullSizeContentView):
+            nsWindow.setStyleMask_(mask | Cocoa.NSWindowStyleMaskFullSizeContentView)
+        if not nsWindow.titlebarAppearsTransparent():
+            nsWindow.setTitlebarAppearsTransparent_(True)
+        if nsWindow.titleVisibility() != Cocoa.NSWindowTitleHidden:
+            nsWindow.setTitleVisibility_(Cocoa.NSWindowTitleHidden)
+        nsWindow.setMovableByWindowBackground_(False)
+        nsWindow.setMovable_(False)
+        if self._isMacFullScreen:
+            return
+        if nsWindow.toolbar() is None:
+            toolbar = Cocoa.NSToolbar.alloc().initWithIdentifier_("GhostDownloaderTitlebar")
+            toolbar.setShowsBaselineSeparator_(False)
+            nsWindow.setToolbar_(toolbar)
+        if nsWindow.toolbarStyle() != Cocoa.NSWindowToolbarStyleUnified:
+            nsWindow.setToolbarStyle_(Cocoa.NSWindowToolbarStyleUnified)
+        if nsWindow.titlebarSeparatorStyle() != Cocoa.NSTitlebarSeparatorStyleNone:
+            nsWindow.setTitlebarSeparatorStyle_(Cocoa.NSTitlebarSeparatorStyleNone)
+
+    def _updateSystemButtonRect(self) -> None:
+        if not self.isSystemButtonVisible() or getattr(self, "_isMacFullScreen", False):
+            return
+        nsWindow = getattr(self, "_MacFramelessWindowBase__nsWindow", None) or getNSWindow(self.winId())
+        if nsWindow is None:
+            return
+        left = nsWindow.standardWindowButton_(Cocoa.NSWindowCloseButton)
+        mid = nsWindow.standardWindowButton_(Cocoa.NSWindowMiniaturizeButton)
+        right = nsWindow.standardWindowButton_(Cocoa.NSWindowZoomButton)
+        if not (left and mid and right):
+            return
+        titlebar = right.superview()
+        if titlebar is None:
+            return
+        titlebarHeight = titlebar.frame().size.height
+        spacing = mid.frame().origin.x - left.frame().origin.x
+        width = mid.frame().size.width
+        height = mid.frame().size.height
+
+        center = QPoint(37, self.titleBar.height() // 2)
+        midOrigin = Cocoa.NSPoint(center.x() - width / 2, titlebarHeight - center.y() - height / 2)
+        for button, origin in (
+            (left, Cocoa.NSPoint(midOrigin.x - spacing, midOrigin.y)),
+            (mid, midOrigin),
+            (right, Cocoa.NSPoint(midOrigin.x + spacing, midOrigin.y)),
+        ):
+            if button.frame().origin != origin:
+                button.setFrameOrigin_(origin)
+
+    MacFramelessWindowBase._extendTitleBarToClientArea = _extendTitleBarToClientArea
+    MacFramelessWindowBase._updateSystemButtonRect = _updateSystemButtonRect

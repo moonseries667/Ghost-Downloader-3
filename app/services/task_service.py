@@ -290,6 +290,7 @@ class TaskService:
     taskCompleted = Signal(object)
     taskFailed = Signal(object)
     tasksAllCompleted = Signal()
+    runningChanged = Signal(bool)
     seedingStarted = Signal(object)
     seedingStopped = Signal(object)
     checksumStarted = Signal(object)
@@ -324,7 +325,6 @@ class TaskService:
         self._fileWatcher = fileWatcher
         self._watchedPaths: dict[str, str] = {}
         self._fileWatcher.fileChanged.connect(self._onWatchedFileChanged)
-        self._hasNotifiedDeleteDenied = False
         self._flushWorkId: str | None = None
 
         cfg.maxTaskNum.valueChanged.connect(self.rebalance)
@@ -432,6 +432,8 @@ class TaskService:
         return work.progress if work else None
 
     def startChecksum(self, task: Task, algorithm: str) -> None:
+        if not task.hasOutputFile or task.isOutputFolder or task.status != TaskStatus.COMPLETED:
+            return
         work = ChecksumWork()
         self._checksums[task.taskId] = work
         work.workId = self._coroutineRunner.submit(
@@ -458,8 +460,7 @@ class TaskService:
         self.cancelChecksum(task)
         self._unwatchFile(task)
         canDelete = shouldDeleteFiles and self._canDeleteIn(task.outputFolder)
-        if shouldDeleteFiles and not canDelete and not self._hasNotifiedDeleteDenied:
-            self._hasNotifiedDeleteDenied = True
+        if shouldDeleteFiles and not canDelete:
             self.fileDeleteDenied.emit()
         def onStopped():
             if canDelete:
@@ -510,6 +511,7 @@ class TaskService:
 
         def apply():
             previous = task.selectedIndexes
+            previousOutput = task.outputPath
             task.setSelection(selectedSet)
             try:
                 self._store.updatePlaceholders(task)
@@ -517,6 +519,9 @@ class TaskService:
                 task.setSelection(previous)
                 self.editFailed.emit(task, e)
                 return
+            if task.outputPath != previousOutput:
+                self.cancelChecksum(task)
+                task.checksums = {}
             if wasCompleted and task.files and any(f.selected and not f.completed for f in task.files):
                 task.completedAt = 0
                 self._unwatchFile(task)
@@ -549,18 +554,25 @@ class TaskService:
                 self.pause(task)
 
     def resumeSaved(self) -> None:
+        running: list[Task] = []
+        waiting: list[Task] = []
         for task in self._store.loadSaved():
             # 不可续传的 Step 若被退出打断，重来会覆盖已写入的数据
             for step in task.steps:
                 if step.status in {TaskStatus.RUNNING, TaskStatus.PAUSED} and not step.canPause and step.receivedBytes > 0:
                     step.setError(TaskError("无法续传，重试将从头开始"))
+            if task.status == TaskStatus.RUNNING:
+                running.append(task)
+                task.setStatus(TaskStatus.WAITING)
+            elif task.status == TaskStatus.WAITING:
+                waiting.append(task)
             self.taskAdded.emit(task)
             if task.status == TaskStatus.COMPLETED and task.hasOutputFile and isExisting(task.outputPath):
                 self._watchFile(task)
                 if task.canSeed and task.shouldSeed:
                     self._seed(task)
-            elif task.status in {TaskStatus.WAITING, TaskStatus.RUNNING}:
-                task.setStatus(TaskStatus.PAUSED)
+        for task in (*running, *waiting):
+            self._schedule(task)
         if cfg.shouldRemoveMissingTasks.value:
             self.removeMissing()
 
@@ -577,9 +589,6 @@ class TaskService:
         cfg.maxTaskNum.valueChanged.disconnect(self.rebalance)
         cfg.shouldRemoveMissingTasks.valueChanged.disconnect(self._onShouldRemoveMissingTasksChanged)
         self._cancelling.clear()
-        for task in self._store.tasks.values():
-            if task.status in {TaskStatus.RUNNING, TaskStatus.WAITING}:
-                task.setStatus(TaskStatus.PAUSED)
 
     def waitingOrder(self) -> list[str]:
         return self._queue.waitingOrder()
@@ -792,6 +801,7 @@ class TaskService:
             if task is not None:
                 self._dispatch(task)
         self._refreshSpeedMeter()
+        self.runningChanged.emit(self._queue.runningCount() > 0)
 
     def _refreshSpeedMeter(self) -> None:
         if self._queue.runningCount() or self._seeding:
