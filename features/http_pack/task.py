@@ -422,7 +422,7 @@ class HttpTaskStep(TaskStep):
                     return
                 except CancelledError:
                     raise
-                except PermanentDownloadError:
+                except (PermanentDownloadError, TaskError):
                     raise
                 except Exception as e:
                     if isinstance(e, OSError) and e.errno in FATAL_IO_ERRNO:
