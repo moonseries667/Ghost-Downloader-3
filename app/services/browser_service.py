@@ -105,6 +105,7 @@ def toInt(data: dict, key: str, default: int) -> int:
 
 def toResourceTaskOptions(resource: dict) -> ResourceTaskOptions:
     hdrs = resource.get("headers") or {}
+    initialHdrs = resource.get("initialHeaders")
     return ResourceTaskOptions(
         url=toStr(resource, "url"),
         name=toStr(resource, "filename"),
@@ -112,6 +113,8 @@ def toResourceTaskOptions(resource: dict) -> ResourceTaskOptions:
         canUseRangeRequests=bool(resource.get("supportsRange")),
         headers=hdrs,
         sourceUserAgent=hdrs.get("user-agent", ""),
+        initialUrl=toStr(resource, "initialUrl"),
+        initialHeaders=initialHdrs if isinstance(initialHdrs, dict) else {},
     )
 
 

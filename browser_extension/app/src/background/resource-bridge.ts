@@ -62,6 +62,7 @@ interface HeaderSnapshot {
   hasRequestHeaders: boolean;
   mime?: string;
   filename?: string;
+  method?: string;
 }
 
 type ResourceBridgeOptions = {
@@ -592,6 +593,8 @@ export function createResourceBridge(options: ResourceBridgeOptions) {
       }
     }
     setHeaderSnapshot(details.url, headers, details.tabId > 0 ? details.tabId : lastActiveTabId, canUseRange, 0, true);
+    const snapshot = headerSnapshotsByUrl.get(details.url);
+    if (snapshot) { snapshot.method = (details.method ?? "").toUpperCase(); }
   }
 
   function onRedirected(details: chrome.webRequest.OnBeforeRedirectDetails): void {
@@ -950,6 +953,21 @@ export function createResourceBridge(options: ResourceBridgeOptions) {
     return { ok: false, message: chrome.i18n.getMessage("errorUnknownDownloadType") };
   }
 
+  // 一次性签名直链在 Chrome 跟随 302 时已被消费，桌面端需回源到跳转前的 URL 重新获取签名
+  function toInitialDownload(item: chrome.downloads.DownloadItem): Record<string, unknown> {
+    if (!item.finalUrl || !HTTP_URL_RE.test(item.url) || toCanonicalUrl(item.url) === toCanonicalUrl(item.finalUrl)) {
+      return {};
+    }
+    const method = headerSnapshotByUrl(item.url)?.method;
+    if (method && method !== "GET") {
+      return {};
+    }
+    return {
+      initialUrl: item.url,
+      initialHeaders: headersByUrl(item.url, item.referrer),
+    };
+  }
+
   async function routeBrowserDownload(item: chrome.downloads.DownloadItem): Promise<CommandResult | null> {
     const finalUrl = item.finalUrl || item.url;
     const matched = resourceByUrl(finalUrl) ?? resourceByUrl(item.url);
@@ -966,6 +984,7 @@ export function createResourceBridge(options: ResourceBridgeOptions) {
         payload: {
           url: finalUrl,
           headers: headersByUrl(finalUrl, item.referrer),
+          ...toInitialDownload(item),
           filename,
           size: typeof item.totalBytes === "number" && item.totalBytes > 0
             ? item.totalBytes

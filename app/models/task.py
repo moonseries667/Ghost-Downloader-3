@@ -117,6 +117,8 @@ class ResourceTaskOptions(TaskOptions):
     name: str = ""
     size: int = 0
     canUseRangeRequests: bool = False
+    initialUrl: str = ""
+    initialHeaders: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

@@ -20,7 +20,10 @@ from app.models.task import (
     RemoteFile, Task, TaskError, TaskOptions, ResourceTaskOptions, SpecialFileSize,
 )
 from app.platform.filesystem import toSafeFilename
-from .task import HTML_RESPONSE_ERROR, HTML_SUFFIXES, HttpTask, HttpTaskStep, isHtmlResponse
+from .task import (
+    HTML_RESPONSE_ERROR, HTML_SUFFIXES, HttpTask, HttpTaskStep,
+    PermanentDownloadError, REDIRECT_REFRESH_STATUS, isHtmlResponse,
+)
 
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QWidget
@@ -93,6 +96,8 @@ async def probe(options: TaskOptions) -> RemoteFile:
         try:
             status = response.status.as_int()
             if status not in {200, 206, 416}:
+                if status in REDIRECT_REFRESH_STATUS and not response.headers.contains_key("cf-mitigated"):
+                    raise PermanentDownloadError(status)
                 response.raise_for_status()
             return (
                 status,
@@ -211,6 +216,9 @@ def buildStep(stepType: type[HttpTaskStep], stepIndex: int, url: str, options: T
         "canUseRangeRequests": file.canUseRangeRequests if file else False,
         "lastModified": file.lastModified if file else "",
     }
+    if isinstance(options, ResourceTaskOptions):
+        fields["initialUrl"] = options.initialUrl
+        fields["initialHeaders"] = dict(options.initialHeaders)
     return stepType(**{**fields, **kwargs})
 
 
@@ -255,7 +263,27 @@ class HttpParser(TaskParser):
                     name=options.name, fileSize=SpecialFileSize.UNKNOWN, canUseRangeRequests=False,
                 )
                 return await self.pack.parse(replace(options, file=file))
-        return await self.pack.parse(replace(options, file=await probe(options)))
+        try:
+            file = await probe(options)
+        except PermanentDownloadError as e:
+            if not (
+                isinstance(options, ResourceTaskOptions)
+                and options.initialUrl
+                and options.initialUrl != options.url
+                and e.status in REDIRECT_REFRESH_STATUS
+            ):
+                raise
+            logger.warning("探测返回 HTTP {}，改用跳转前链接重试", e.status)
+            options = replace(
+                options,
+                url=options.initialUrl,
+                headers=dict(options.initialHeaders),
+                sourceUserAgent=next((v for k, v in options.initialHeaders.items() if k.lower() == "user-agent"), ""),
+                initialUrl="",
+                initialHeaders={},
+            )
+            file = await probe(options)
+        return await self.pack.parse(replace(options, file=file))
 
 
 def buildOptionCards(task: Task, parent: QWidget | None = None) -> list[OptionCard]:

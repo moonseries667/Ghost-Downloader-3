@@ -22,6 +22,7 @@ from app.platform.file_writer import FileWriter
 STREAM_READ_TIMEOUT = 30
 MAX_BAD_RANGE_RESPONSES = 3
 PERMANENT_STATUS = frozenset({400, 401, 403, 404, 405, 410, 451})
+REDIRECT_REFRESH_STATUS = frozenset({401, 403, 410})
 FATAL_IO_ERRNO = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EIO})
 HTML_CONTENT_TYPES = frozenset({"text/html", "application/xhtml+xml"})
 HTML_SUFFIXES = frozenset({".html", ".htm", ".xhtml"})
@@ -132,6 +133,8 @@ class HttpTaskStep(TaskStep):
     canUseRangeRequests: bool = False
     httpByteOffset: int = 0
     lastModified: str = ""
+    initialUrl: str = ""
+    initialHeaders: dict[str, str] = field(default_factory=dict)
     filePath: str = ""
     isAccelerated: bool = False
     isFinishing: bool = field(default=False, init=False, repr=False)
@@ -150,6 +153,8 @@ class HttpTaskStep(TaskStep):
             httpByteOffset=start,
             fileSize=end - start,
             filePath=str(path),
+            initialUrl=self.initialUrl,
+            initialHeaders=dict(self.initialHeaders),
         )
         step._bindTask(self.task)
         return step
@@ -332,6 +337,17 @@ class HttpTaskStep(TaskStep):
             if recordFile is not None:
                 recordFile.close()
 
+    def _refreshRedirect(self, status: int, response) -> bool:
+        if (
+            status in REDIRECT_REFRESH_STATUS
+            and not response.headers.contains_key("cf-mitigated")
+            and self._effectiveUrl != self.url
+        ):
+            self._shouldPinRedirectUrl = False
+            self._effectiveUrl = self.url
+            return True
+        return False
+
     async def _runSubworker(self, subworker: HttpSubworker, writer: FileWriter) -> None:
         if self.canUseRangeRequests and self.fileSize == SpecialFileSize.UNKNOWN:
             badRangeCount = 0
@@ -349,6 +365,8 @@ class HttpTaskStep(TaskStep):
                     response = await client.get(self._effectiveUrl, headers=headers)
                     try:
                         status = response.status.as_int()
+                        if self._refreshRedirect(status, response):
+                            continue
                         if status in PERMANENT_STATUS or response.headers.contains_key("cf-mitigated"):
                             raise PermanentDownloadError(status)
                         if status in {200, 206} and isUnexpectedHtml(response, self.outputPath):
@@ -399,6 +417,8 @@ class HttpTaskStep(TaskStep):
                     response = await client.get(self._effectiveUrl)
                     try:
                         status = response.status.as_int()
+                        if self._refreshRedirect(status, response):
+                            continue
                         if status in PERMANENT_STATUS or response.headers.contains_key("cf-mitigated"):
                             raise PermanentDownloadError(status)
                         if status in {200, 206} and isUnexpectedHtml(response, self.outputPath):
@@ -471,6 +491,8 @@ class HttpTaskStep(TaskStep):
                         if subworker not in self.subworkers:
                             return
                         status = response.status.as_int()
+                        if self._refreshRedirect(status, response):
+                            continue
                         if status in PERMANENT_STATUS or response.headers.contains_key("cf-mitigated"):
                             raise PermanentDownloadError(status)
                         if status in {200, 206} and isUnexpectedHtml(response, self.outputPath):
@@ -510,7 +532,7 @@ class HttpTaskStep(TaskStep):
                                 raise RangeNotSupportedError()
                             else:
                                 raise Exception(f"服务器拒绝了范围请求，状态码：{status}")
-                        self._effectiveUrl = str(response.url)
+                        self._effectiveUrl = str(response.url) if self._shouldPinRedirectUrl else self._effectiveUrl
                         if len(self.subworkers) == 1 and self.canUseRangeRequests:
                             for newSw in self._splitSlowest(self.subworkerCount):
                                 self._taskGroup.create_task(self._runSubworker(newSw, writer))
@@ -587,6 +609,7 @@ class HttpTaskStep(TaskStep):
         )
         self._emulation = toEmulation(profile, self._sourceUa)
         self._effectiveUrl = self.url
+        self._shouldPinRedirectUrl = True
         self.isFinishing = False
 
         self.subworkers = self._loadRecord() if self.canUseRangeRequests else []
@@ -627,6 +650,27 @@ class HttpTaskStep(TaskStep):
                         self.setStatus(TaskStatus.PAUSED)
                         raise
                     except ExceptionGroup as eg:
+                        permanent = next((e for e in eg.exceptions if isinstance(e, PermanentDownloadError)), None)
+                        if (
+                            permanent is not None
+                            and permanent.status in REDIRECT_REFRESH_STATUS
+                            and self.initialUrl
+                            and self.url != self.initialUrl
+                        ):
+                            logger.warning("签名直链已失效（{}），改用跳转前链接重试", permanent.status)
+                            self.url = self.initialUrl
+                            self.headers = dict(self.initialHeaders)
+                            self.initialUrl, self.initialHeaders = "", {}
+                            self._effectiveUrl = self.url
+                            self._shouldPinRedirectUrl = False
+                            self._sourceUa = (
+                                next((v for k, v in self.headers.items() if k.lower() == "user-agent"), "")
+                                if profile == "auto" and not self.userAgent else ""
+                            )
+                            self._emulation = toEmulation(profile, self._sourceUa)
+                            if isinstance(self.task, HttpTask):
+                                self.task.url = self.url
+                            continue
                         for exc in eg.exceptions:
                             if isinstance(exc, PermanentDownloadError):
                                 raise TaskError("服务器返回了错误（{status}）", status=exc.status) from eg
