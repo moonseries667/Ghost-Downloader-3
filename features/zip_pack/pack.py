@@ -82,12 +82,23 @@ def buildEntries(infos: list[zipfile.ZipInfo], centralOffset: int) -> list[ZipEn
 
 
 async def fetchRange(options: TaskOptions, offset: int, length: int) -> bytes:
-    emulation = toEmulation(options.clientProfile or cfg.clientProfile.value, options.sourceUserAgent)
-    client = buildClient(emulation=emulation, userAgent=options.userAgent or None, timeout=30)
+    profile = options.clientProfile or cfg.clientProfile.value
+    userAgent = options.userAgent
+    sourceUa = (
+        options.sourceUserAgent
+        or next((v for k, v in options.headers.items() if k.lower() == "user-agent"), "")
+    ) if profile == "auto" and not userAgent else ""
+    emulation = toEmulation(profile, sourceUa)
+    client = buildClient(
+        emulation=emulation,
+        headers=options.headers or None,
+        userAgent=userAgent or None,
+        sourceUserAgent=sourceUa,
+        timeout=30,
+    )
     try:
         end = offset + length - 1
-        headers = {**options.headers, "range": f"bytes={offset}-{end}", "accept-encoding": "identity"}
-        response = await client.get(options.url, headers=headers)
+        response = await client.get(options.url, headers={"range": f"bytes={offset}-{end}", "accept-encoding": "identity"})
         try:
             status = response.status.as_int()
             contentRange = bytes(response.headers.get("content-range") or b"")
