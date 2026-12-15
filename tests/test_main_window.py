@@ -10,6 +10,7 @@ import qfluentwidgets
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
+from app.config.cfg import CloseMode, cfg
 from app.models.pack import PackServices
 from app.services.plan import Plan
 from app.view.qfw_patch import patchLinuxFrameless
@@ -34,6 +35,7 @@ def mainWindow(qapp, engine, monkeypatch):
     monkeypatch.setattr(MainWindow, "setMicaEffectEnabled", lambda self, _enabled: None)
     monkeypatch.setattr(MainWindow, "_refreshBackgroundEffect", lambda self: None)
     monkeypatch.setattr(MainWindow, "_onSpeedChanged", lambda self, _speed: None)
+    monkeypatch.setattr(cfg.closeMode, "value", CloseMode.BACKGROUND)
 
     quarkConfig.cookie.value = ""
     telegramConfig.inboxChatId.value = ""
